@@ -1,10 +1,13 @@
 """mgl local helper: serves web_nexus.html and does what a browser can't."""
 from concurrent.futures import ThreadPoolExecutor
-import atexit, mmap, base64, configparser, errno, hashlib, html, io, json, os, re, shlex, secrets, shutil, stat, struct, subprocess, sys, tempfile, threading, time, uuid, webbrowser, zipfile
+from types import SimpleNamespace
+import importlib.util, atexit, mmap, base64, configparser, errno, hashlib, html, io, json, os, re, shlex, secrets, shutil, stat, struct, subprocess, sys, tempfile, threading, time, uuid, webbrowser, zipfile, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, urlencode, quote, unquote
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from http.client import HTTPException
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("MGL_HOME") or ROOT.parents[1])  # where your files live; the exe's folder
@@ -16,11 +19,14 @@ ICON_DIR = LIB / "assets_icons"
 ICON_PNG, ICON_ICO = ICON_DIR / "app_icon.png", ICON_DIR / "app_icon.ico"  # your own program icon
 BACKUPS = HOME / "backup"
 VERSIONS = HOME / "versions"  # update zips for "Check for updates"
+RELEASES = "https://api.github.com/repos/asdfroden/mgl/releases/latest"  # where new versions are published
 HTTPD, AGAIN = None, False
 PORT, TOKEN = 8777, secrets.token_urlsafe(24)
 IMG = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".bmp")
-META = ("dir", "genre", "logo_crop", "used_rawg", "used_steam", "used_ea", "steam_appid", "logo_size", "logo_shadow", "shadow_opacity", "shadow_glow", "match", "description", "developer", "publisher", "released", "extra", "color", "order", "logo_pos", "service", "tools", "launch_mode", "service_cmd", "last_played", "link", "sort_name", "releases", "rich", "region", "platform", "collection", "store", "store_status", "mods", "asset_name", "icon_checked")
-VERSION, PROGRESS, SEEN = "v0.0.404", {}, set()
+META = ("dir", "genre", "logo_crop", "used_rawg", "used_steam", "used_ea", "steam_appid", "logo_size", "logo_shadow", "shadow_opacity", "shadow_glow", "match", "description", "developer", "publisher", "released", "extra", "color", "order", "logo_pos", "service", "tools", "launch_mode", "service_cmd", "last_played", "link", "sort_name", "releases", "rich", "region", "platform", "collection", "store", "store_status", "mods", "asset_name", "icon_checked", "steam_managed", "steam_missing", "steam_skip")
+VERSION, PROGRESS, SEEN = "v0.0.411", {}, set()  # the release; goes up with every one
+RELEASED = "2026-12-28"
+ENGINE_VERSION = "v0.0.411"  # goes up only when this file changes (the two lines above don't count)
 STARTED, PROCS = {}, {}  # launch times, and processes started outside Windows
 # documents only: nothing here can run a program when opened
 MANUALS = (".pdf", ".epub", ".mobi", ".azw3", ".djvu", ".cbz", ".cbr", ".txt", ".md", ".rtf", ".doc", ".docx", ".odt",
@@ -313,6 +319,8 @@ def save_game(d):
             found = folder_service(game["folder"])
             if found: game["service"] = found
         if not d.get("id"): add_steam_link(game)
+        elif old.get("folder") != game["folder"]:  # pointed somewhere else by hand
+            game.pop("steam_managed", None); game.pop("steam_missing", None)
         typed = Path(d["folder"].strip().strip('"'))
         if is_link(typed): game["link"] = os.path.abspath(typed)
         elif old.get("folder") != game["folder"]: game.pop("link", None)
@@ -515,7 +523,7 @@ def set_icon(images, original=None):
             for old in ICON_DIR.glob("app_icon_original.*"): old.unlink(missing_ok=True)
             (ICON_DIR / ("app_icon_original" + ext)).write_bytes(data)
     apply_icon()
-    return {"app_icon": icon_stamp(), "fonts": font_list()}
+    return {"app_icon": icon_stamp()}
 
 def icon_stamp():
     return ICON_PNG.stat().st_mtime_ns // 1000000 if ICON_PNG.is_file() else 0
@@ -717,30 +725,158 @@ def tool_file(gid, tid):
 FONT_DIR = LIB / "fonts"
 FONT_TYPES = {".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff", ".woff2": "font/woff2"}
 
-def font_list():
-    return sorted(f.name for f in FONT_DIR.iterdir() if f.suffix.lower() in FONT_TYPES) if FONT_DIR.is_dir() else []
+WEIGHTS = (("hairline", 100), ("thin", 100), ("extralight", 200), ("ultralight", 200), ("semibold", 600), ("demibold", 600),
+           ("extrabold", 800), ("ultrabold", 800), ("light", 300), ("medium", 500), ("bold", 700), ("black", 900), ("heavy", 900))
+STRETCH = (50, 62.5, 75, 87.5, 100, 112.5, 125, 150, 200)
+
+def font_ext(data):
+    return {b"OTTO": ".otf", b"wOFF": ".woff", b"wOF2": ".woff2", b"true": ".ttf", b"\0\1\0\0": ".ttf"}.get(data[:4])
+
+def clean_name(text):
+    return re.sub(r"[^\w ()-]+", " ", text).strip()[:60].strip()
+
+def font_tables(data):
+    """The tables that describe a font. WOFF2 is compressed in a way Python can't read, so it gives none."""
+    found, woff = {}, data[:4] == b"wOFF"
+    if data[:4] == b"wOF2": return found
+    for i in range(struct.unpack_from(">H", data, 12 if woff else 4)[0]):
+        if woff:
+            tag, at, packed, size = struct.unpack_from(">4sIII", data, 44 + 20 * i)
+        else:
+            tag, _, at, size = struct.unpack_from(">4sIII", data, 12 + 16 * i)
+            packed = size
+        if tag in (b"OS/2", b"name", b"fvar"):
+            raw = data[at:at + packed]
+            found[tag] = zlib.decompress(raw) if packed < size else raw
+    return found
+
+def font_face(data, filename):
+    """(family, weight, style, stretch) read from the font itself, or guessed from its file name."""
+    stem = Path(filename).stem
+    plain = re.sub(r"[^a-z]", "", stem.lower())
+    family = re.split(r"[-_\[]", stem)[0]
+    weight = str(next((n for word, n in WEIGHTS if word in plain), 400))
+    style = "italic" if "italic" in plain or "oblique" in plain else "normal"
+    stretch = "100%"
+    try:
+        tables = font_tables(data)
+        if b"OS/2" in tables:
+            heavy, wide = struct.unpack_from(">HH", tables[b"OS/2"], 4)
+            if 1 <= heavy <= 1000: weight = str(heavy)
+            if 1 <= wide <= 9: stretch = f"{STRETCH[wide - 1]}%"
+            style = "italic" if struct.unpack_from(">H", tables[b"OS/2"], 62)[0] & 0x201 else "normal"
+        if b"name" in tables:
+            table, names = tables[b"name"], {}
+            _, count, base = struct.unpack_from(">HHH", table, 0)
+            for i in range(count):
+                platform, _, language, key, size, at = struct.unpack_from(">6H", table, 6 + 12 * i)
+                if platform == 3 and key in (1, 16) and (key not in names or language == 0x409):
+                    names[key] = table[base + at:base + at + size].decode("utf-16-be", "ignore")
+            family = names.get(16) or names.get(1) or family
+        if b"fvar" in tables:  # a variable font holds a whole range in one file
+            table = tables[b"fvar"]
+            start, _, count, size = struct.unpack_from(">HHHH", table, 4)
+            for i in range(count):
+                tag, low, _, high = struct.unpack_from(">4siii", table, start + size * i)
+                low, high = low / 65536, high / 65536
+                if tag == b"wght": weight = f"{low:g} {high:g}"
+                if tag == b"wdth": stretch = f"{low:g}% {high:g}%"
+    except (struct.error, zlib.error, ValueError): pass
+    family = clean_name(re.sub(r"\s*\d+pt\b", "", family)) or "font"  # optical sizes belong to one family
+    return family, weight, style, stretch
+
+def font_faces():
+    """Every installed font, with the files that make up each one."""
+    found = {}
+    if not FONT_DIR.is_dir(): return found
+    for f in sorted(FONT_DIR.iterdir()):
+        if f.suffix.lower() in FONT_TYPES and f.is_file(): found[f.name] = [{"file": f.name}]
+        elif (f / "faces.json").is_file():
+            try: found[f.name] = json.loads((f / "faces.json").read_text("utf-8"))
+            except (OSError, ValueError): pass
+    return found
+
+def font_state():
+    faces = font_faces()
+    return {"fonts": list(faces), "faces": faces}
+
+def install_family(family, files):
+    """Saves one family's files together. files is a list of (data, weight, style, stretch)."""
+    span = lambda text: [float(n.rstrip("%")) for n in text.split()]
+    variable = [(style, span(stretch)) for _, weight, style, stretch in files if " " in weight]
+    keep = {}
+    for data, weight, style, stretch in files:
+        if " " not in weight and any(s == style and r[0] <= span(stretch)[0] <= r[-1] for s, r in variable):
+            continue  # the variable file already covers this one
+        keep.setdefault((weight, style, stretch), data)
+    folder = FONT_DIR / family
+    if folder.is_dir(): shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    faces = []
+    for n, ((weight, style, stretch), data) in enumerate(keep.items()):
+        name = f"{n}{font_ext(data)}"
+        (folder / name).write_bytes(data)
+        faces.append({"file": f"{family}/{name}", "weight": weight, "style": style, "stretch": stretch})
+    write_json(folder / "faces.json", faces)
+
+def font_pack(items):
+    """Installs the fonts from a zip or folder, one entry per family. items gives (file name, size, reader)."""
+    families, count, total = {}, 0, 0
+    for name, size, read in items:
+        base = Path(name).name
+        if base.startswith("._") or Path(base).suffix.lower() not in FONT_TYPES or size > 30_000_000: continue
+        count, total = count + 1, total + size
+        if count > 500 or total > 200_000_000: raise ValueError("That has too many fonts. Choose one font's folder or zip.")
+        data = read()
+        if not font_ext(data): continue
+        family, *face = font_face(data, base)
+        families.setdefault(family, []).append((data, *face))
+    if not families: raise ValueError("No TTF, OTF, WOFF or WOFF2 fonts were found there.")
+    FONT_DIR.mkdir(parents=True, exist_ok=True)
+    for family, files in families.items(): install_family(family, files)
+    main = max(families, key=lambda f: len(families[f]))
+    return {"name": main, "added": list(families), **font_state()}
 
 def add_font(d):
-    """Installs a font from a direct link, or from a local file the page sends."""
-    link = d.get("link", "").strip()
+    """Installs a font file, zip or folder, from a direct link, this PC, or a file the page sends."""
+    link, folder = d.get("link", "").strip(), d.get("folder", "").strip().strip('"')
+    if folder:
+        root = Path(folder)
+        if not root.is_dir(): raise ValueError("That folder wasn't found.")
+        try: return font_pack((f.name, f.stat().st_size, f.read_bytes) for f in root.rglob("*") if f.is_file())
+        except OSError: raise ValueError("That folder couldn't be read.")
     if link:
         if not link.lower().startswith(("http://", "https://")): raise ValueError("Enter a link that starts with https://")
         try:
             with urlopen(Request(link, headers={"User-Agent": "Mozilla/5.0 mgl"}), timeout=30) as r:
                 named = r.headers.get_filename() or unquote(Path(urlparse(r.geturl()).path).name)
-                data = r.read(30_000_001)
-        except (OSError, ValueError): raise ValueError("Couldn't download that font. Check the link.")
+                data = r.read(150_000_001)
+        except (OSError, ValueError, HTTPException): raise ValueError("Couldn't download that font. Check the link.")
     else: named, data = d["name"], base64.b64decode(d["data"])
-    ext = {b"OTTO": ".otf", b"wOFF": ".woff", b"wOF2": ".woff2", b"true": ".ttf", b"\0\1\0\0": ".ttf"}.get(data[:4])
-    if not ext or len(data) > 30_000_000: raise ValueError("That isn't a font file. Use a TTF, OTF, WOFF or WOFF2 up to 30 MB.")
-    name = (re.sub(r"[^\w .()-]+", "_", Path(named).stem)[:60].strip(" .") or "font") + ext
+    if len(data) > 150_000_000: raise ValueError("That file is over 150 MB.")
+    if data[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                return font_pack((i.filename, i.file_size, lambda i=i: z.read(i)) for i in z.infolist()
+                                 if not i.is_dir() and "__MACOSX" not in i.filename)
+        except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error):
+            raise ValueError("That zip couldn't be read.")
+    ext = font_ext(data)
+    if not ext or len(data) > 30_000_000: raise ValueError("That isn't a font. Use a TTF, OTF, WOFF, WOFF2 or a zip of them.")
+    family, *face = font_face(data, named)
     FONT_DIR.mkdir(parents=True, exist_ok=True)
+    if " " in face[0]:  # a single variable file needs its weight range recorded
+        install_family(family, [(data, *face)])
+        return {"name": family, "added": [family], **font_state()}
+    name = (re.sub(r"[^\w .()-]+", "_", Path(named).stem)[:60].strip(" .") or "font") + ext
     (FONT_DIR / name).write_bytes(data)
-    return {"name": name, "fonts": font_list()}
+    return {"name": name, "added": [name], **font_state()}
 
 def remove_font(name):
-    if name in font_list(): (FONT_DIR / name).unlink()
-    return {"fonts": font_list()}
+    if name in font_faces():
+        path = FONT_DIR / name
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+    return font_state()
 
 def pe_icon(path):
     """The largest icon inside a Windows program, as (bytes, extension), or None."""
@@ -1090,6 +1226,10 @@ def start_game(gid):
     return {}
 
 def launch(gid):
+    g = find(gid)
+    if g.get("steam_missing"):  # uninstalled in Steam: offer to put it back
+        through_service(f"steam://install/{int(g['steam_managed'])}")
+        return {}
     start_game(gid)
     with LOCK:
         find(gid)["last_played"] = time.time()
@@ -1239,7 +1379,8 @@ def move_info(gid):
     if not (link and points_to(link, folder)):
         link = next((str(Path(f) / folder.name) for f in library_folders() if points_to(Path(f) / folder.name, folder)), "")
     steam = steam_installed(folder) or bool(link) and steam_installed(link)
-    return {"module": module_on("game_mover"), "link": link, "steam": steam,
+    managed = not link and "steam" not in db.get("disabled", []) and not g.get("steam_missing") and g.get("steam_managed")
+    return {"module": module_on("game_mover"), "link": link, "steam": steam, "appid": managed or 0,
             "folders": [f for f in library_folders() if os.path.isdir(f) and Path(f).resolve() != folder.parent]}
 
 def module_exe(mid): return MODULE_DIR / mid / MODULES[mid]["exe"]
@@ -1247,7 +1388,7 @@ def module_exe(mid): return MODULE_DIR / mid / MODULES[mid]["exe"]
 def module_on(mid): return module_exe(mid).is_file() and mid not in db.get("disabled", [])
 
 def toggle_module(mid):
-    MODULES[mid]  # unknown ids fail here
+    if mid != "steam": MODULES[mid]  # unknown ids fail here
     with LOCK:
         db["disabled"] = sorted(set(db.get("disabled", [])) ^ {mid})
         save()
@@ -1399,6 +1540,8 @@ def delete(gid):
     with LOCK:
         if gid in MOVING: raise ValueError("This game is being moved.")
         folder = gdir(gid)
+        appid = find(gid).get("steam_managed")
+        if appid: db["steam_ignored"] = sorted(set(db.get("steam_ignored", [])) | {appid})  # don't add it back
         db["games"].remove(find(gid))
         shutil.rmtree(folder, ignore_errors=True)  # art copies only, never game files
         save()
@@ -1449,168 +1592,103 @@ def api_on(name):
     return name not in db.get("apis_off", [])
 
 def api_toggle(name):
-    if name not in ("steam", "epic", "gog", "ubisoft", "ea", "battlenet", "sgdb", "rawg"): raise ValueError("Unknown service.")
+    if name not in services(): raise ValueError("Unknown service.")
     with LOCK:
         db["apis_off"] = sorted(set(db.get("apis_off", [])) ^ {name})
         save()
     return db["apis_off"]
 
-def rawg(path, **params):
-    if not api_on("rawg"): raise ValueError("RAWG is disabled.")
-    return fetch(f"https://api.rawg.io/api/{path}?" + urlencode({"key": db.get("rawg", ""), **params}))
+# Web services live in modules/webservices, one file each. A deleted file is a service removed.
+SERVICE_DIR = MODULE_DIR / "webservices"
+LOADED = {}  # path -> (time changed, module)
 
-# EA has no public API, so this reads the game pages on ea.com
-EA_LINK = re.compile(r"(?:https?://)?(?:www\.)?ea\.com(?:/[a-z]{2}(?:-[a-z]{2,4})?)?/games/([a-z0-9-]+)/([a-z0-9-]+)(?:[/?#]\S*)?", re.I)
-plain_name = lambda s: "".join(c for c in s.lower() if c.isalnum())
+def load_file(path):
+    stamp = path.stat().st_mtime_ns
+    if LOADED.get(path, (None,))[0] != stamp:
+        spec = importlib.util.spec_from_file_location("mgl_" + path.stem.lstrip("_"), path)
+        module = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)  # no .pyc files beside the modules
+        LOADED[path] = (stamp, module)
+    return LOADED[path][1]
 
-def ea_get(url, limit=6_000_000):
-    with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0 mgl", "Accept-Language": "en-US,en"}), timeout=12) as r:
-        host = urlparse(r.geturl()).hostname or ""
-        if host != "ea.com" and not host.endswith(".ea.com"): raise OSError("left ea.com")
-        return r.read(limit)
+def host():
+    """What a web service module can use from mgl."""
+    return SimpleNamespace(**globals())
 
-def ea_parse(text):
-    """Name, details and artwork links from one ea.com game page."""
-    meta, logos = {}, []
-    for tag in re.findall(r"<(?:meta|img)\b[^>]*>", text, re.I):
-        a = {k.lower(): html.unescape(v or w) for k, v, w in re.findall(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""", tag)}
-        if tag[1:5].lower() == "meta": meta.setdefault(a.get("property") or a.get("name") or "", a.get("content", ""))
-        elif "logo" in a.get("alt", "").lower(): logos.append((a["alt"], a.get("src", "")))
-    name = re.sub(r"^Buy\s+|\s*[|\u2013-]\s*(Electronic Arts|EA|Official).*$|\s+(Features|Official Site)$", "", meta.get("og:title", "")).strip()
-    body = re.sub(r"<(script|style)\b.*?</\1>", " ", text, flags=re.I | re.S)
-    lines = [t for t in (html.unescape(x).strip() for x in re.sub(r"<[^>]*>", "\n", body).split("\n")) if t]
-    after = lambda label: next((lines[i + 1] for i, t in enumerate(lines[:-1]) if t.lower() == label), "")
-    genre, date = after("base game"), after("release date").split(" - ")[0].strip()
-    art = meta.get("og:image", "")
-    logo = next((src for alt, src in logos if plain_name(name) and plain_name(name) in plain_name(alt) and src.startswith("https://")), "")
-    return {"name": name, "art": art if art.startswith("https://") else "", "logo": logo,
-            "description": meta.get("og:description", "") or meta.get("description", ""),
-            "developer": after("developer")[:80], "publisher": after("publisher")[:80],
-            "genre": genre if len(genre) < 40 and genre.lower() != "available on" else "",
-            "releases": [{"date": date, "region": "", "platform": "PC"}] if re.search(r"\b(19|20)\d\d\b", date) and len(date) < 30 else []}
+def helper(name):
+    try: return load_file(SERVICE_DIR / f"{name}.py")
+    except Exception: raise ValueError(f"The web services file {name}.py is missing or broken.")
 
-def ea_page(link):
-    if not api_on("ea"): raise ValueError("EA App Web Assets is disabled.")
-    m = EA_LINK.fullmatch(link.strip())
-    if not m: raise ValueError("Enter a game page link like https://www.ea.com/games/it-takes-two/it-takes-two")
-    base = f"https://www.ea.com/games/{m[1].lower()}/{m[2].lower()}"
-    for url in (base + "/buy", base):  # the buy page lists publisher and release date
-        try: page = ea_parse(ea_get(url).decode("utf-8", "replace"))
-        except OSError: continue
-        if page["name"]: return {**page, "link": base}
-    raise ValueError("Couldn't read that page on ea.com. Check the link and your connection.")
+def services():
+    """Every service whose file is present, in search order."""
+    found = {}
+    if SERVICE_DIR.is_dir():
+        for path in sorted(SERVICE_DIR.glob("web_*.py")):
+            try:
+                module = load_file(path)
+                found[module.INFO["id"]] = module
+            except Exception: continue  # a broken file must not stop mgl
+    return dict(sorted(found.items(), key=lambda x: x[1].INFO.get("order", 99)))
 
-def ea_find(q, tried=lambda done, total: None):
-    """EA has no search to ask, so this tries the addresses a game of this name would have."""
-    words = re.sub(r"[^a-z0-9]+", " ", re.sub(r"['\u2019\u2122\u00ae]", "", q.lower())).split()
-    if not words: return None
-    slug = "-".join(words)
-    pairs = [(slug, slug)] + [("-".join(words[:n]), slug) for n in range(min(len(words) - 1, 4), 0, -1)]
-    if words[:2] == ["ea", "sports"] and len(words) > 3: pairs.insert(0, ("-".join(words[:3]), "-".join(words[2:])))
-    checked = []
-    def attempt(pair):
-        base = f"https://www.ea.com/games/{pair[0]}/{pair[1]}"
-        checked.append(pair)
-        tried(len(checked), len(pairs))
-        try: page = ea_parse(ea_get(base).decode("utf-8", "replace"))
-        except OSError: return None
-        return {**page, "link": base} if plain_name(page["name"]) == plain_name(q) else None
-    with ThreadPoolExecutor(6) as pool:
-        return next((x for x in pool.map(attempt, pairs) if x), None)
+def web_service(sid):
+    module = services().get(sid)
+    if not module: raise ValueError("That web service isn't installed.")
+    if not api_on(sid): raise ValueError(f"{module.INFO['name']} is disabled.")
+    return module
 
-# Ubisoft and Blizzard have no search to ask, so these read a page link you paste
-PAGES = {"Ubisoft": ("ubisoft", "ubi", ("ubisoft.com", "ubi.com")), "Battle.net": ("battlenet", "bnet", ("battle.net", "blizzard.com"))}
+def by_source(source):
+    for sid, module in services().items():
+        if module.INFO["source"] == source: return web_service(sid)
+    raise ValueError(f"The {source} web service isn't installed.")
 
-def on_host(url, hosts):
-    u = urlparse(url)
-    return u.scheme == "https" and any(u.hostname == h or (u.hostname or "").endswith("." + h) for h in hosts)
+def service_list():
+    return [{**{k: v for k, v in m.INFO.items() if k != "order"}, "script": hasattr(m, "SCRIPT")} for m in services().values()]
 
-def web_get(url, limit=30_000_000):
-    if not url.startswith("https://"): raise OSError("not https")
-    with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0 mgl", "Accept-Language": "en-US,en"}), timeout=15) as r:
-        return r.read(limit)
+def service_call(d):
+    action = getattr(web_service(d["name"]), "ACTIONS", {}).get(d["action"])
+    if not action: raise ValueError("That service can't do that.")
+    return action(host(), d.get("args", {}))
 
-def web_page(source, link):
-    hosts = PAGES[source][2]
-    if not on_host(link, hosts): raise ValueError(f"Paste a {hosts[-1]} page link.")
-    try: page = ea_parse(web_get(link, 6_000_000).decode("utf-8", "replace"))
-    except OSError: raise ValueError("That page couldn't be read. The site may block apps.")
-    if not page["name"] or not page["art"]: raise ValueError("That page has no artwork mgl can read.")
-    return page
+def web_art(gid, source, ref, missing=False, force=False):
+    return by_source(source).art(host(), gid, ref, missing=missing, force=force)
 
-def epic_images(offer):
-    by = {i.get("type"): i.get("url") for i in offer.get("keyImages") or []}
-    first = lambda *types: next((by[t] for t in types if by.get(t)), "")
-    wide = first("DieselStoreFrontWide", "OfferImageWide", "DieselGameBox")
-    return {"cover": first("DieselGameBoxTall", "OfferImageTall", "DieselStoreFrontTall"), "wide": wide,
-            "background": wide, "logo": first("DieselGameBoxLogo", "ProductLogo")}
-
-def web_art(gid, source, ref, missing=False):
-    if source == "Steam": return steam_art(gid, ref, False, missing)
-    if source == "EA": return ea_art(gid, ref, False, missing)
-    api, tag = PAGES[source][:2] if source in PAGES else {"GOG": ("gog", "gog"), "Epic": ("epic", "epic")}[source]
-    if not api_on(api): raise ValueError(source + " Web Assets is disabled.")
+def drop_art(gid):
+    """Removes artwork an earlier match downloaded, when a new match brings none."""
     if gid in MOVING: raise ValueError("This game is being moved.")
-    if source == "GOG":
-        x = fetch(f"https://api.gog.com/v2/games/{int(ref)}").get("_links", {})
-        href = lambda k: (x.get(k) or {}).get("href", "")
-        links = {"cover": href("boxArtImage"), "background": href("galaxyBackgroundImage") or href("backgroundImage"), "wide": href("logo")}
-    elif source == "Epic":
-        links = epic_images(fetch("https://api.egdata.app/offers/" + quote(str(ref), safe="")))
-    else:
-        art = web_page(source, str(ref))["art"]
-        links = {"background": art, "wide": art}
-    key = hashlib.sha1(str(ref).encode()).hexdigest()[:10]
-    return save_art(gid, f"{tag}_{key}", {k: v for k, v in links.items() if v}, web_get, False, missing)
+    return keep_art(gid, {}, False, False)
+
+def linked_art(gid):
+    """[source, reference] for each enabled service this game already points to."""
+    game, found = find(gid), []
+    for sid, module in services().items():
+        ref = api_on(sid) and hasattr(module, "linked") and module.linked(game)
+        if ref: found.append([module.INFO["source"], ref])
+    return sorted(found, key=lambda x: x[0] != "Steam")
 
 SEARCHES = {}  # searches in flight, so the page can show what each source is doing
 
 def match_search(q, art=False, sid=""):
-    """Asks every source at once. Results keep a fixed order, whichever answers first."""
+    """Asks every installed source at once. Results keep a fixed order, whichever answers first."""
     q = q.strip()
-    linked = bool(EA_LINK.fullmatch(q))
-    by_name = not linked and "://" not in q
     jobs, progress = [], {}
-    row = lambda source, mid, name, image="", year="": {"source": source, "id": mid, "name": name, "image": image or "", "year": year}
-    def job(source, label, note, run):
-        progress[label] = {"state": "busy", "note": note, "count": 0}
-        jobs.append((source, label, run))
-    def page(source): return [row(source, q, web_page(source, q)["name"])]
-    def gog():
-        url = "https://catalog.gog.com/v1/catalog?" + urlencode({"query": "like:" + q, "limit": 6, "productType": "in:game,pack"})
-        return [row("GOG", x["id"], x["title"], x.get("coverHorizontal")) for x in fetch(url).get("products", [])]
-    def epic():
-        url = "https://api.egdata.app/v1/search?" + urlencode({"title": q, "offerType": "BASE_GAME", "limit": 6, "fields": "card"})
-        return [row("Epic", x["id"], x["title"], epic_images(x).get("wide")) for x in fetch(url).get("data", [])]
-    def ea():
-        def tried(done, total): progress["EA"]["note"] = f"Checked {done} of {total} likely page addresses"
-        x = ea_page(q) if linked else ea_find(q, tried)
-        if not x: return []
-        return [row("EA", x["link"], x["name"], x["art"] + ("&" if "?" in x["art"] else "?") + "w=160" if x["art"] else "")]
-    def steam():
-        url = "https://store.steampowered.com/api/storesearch/?" + urlencode({"term": q, "cc": "us", "l": "english"})
-        return [row("Steam", x["id"], x["name"], x.get("tiny_image")) for x in fetch(url).get("items", [])[:8]]
-    def from_rawg():
-        return [row("RAWG", x["id"], x["name"], x.get("background_image"), (x.get("released") or "")[:4])
-                for x in rawg("games", search=q, page_size=8).get("results", [])]
-    if art:
-        for source, (api, _, hosts) in PAGES.items():
-            if api_on(api) and on_host(q, hosts): job(source, source, "Reading the page you linked", lambda s=source: page(s))
-        if by_name and api_on("gog"): job("GOG", "GOG", "Searching the GOG catalog", gog)
-        if by_name and api_on("epic"): job("Epic", "Epic", "Searching egdata.app", epic)
-    if api_on("ea"): job("EA", "EA", "Reading the page you linked" if linked else "Looking for the game's page on ea.com", ea)
-    if by_name and api_on("steam"): job("Steam", "Steam", "Searching the Steam store", steam)
-    if by_name and not art and db.get("rawg") and api_on("rawg"): job("RAWG", "RAWG", "Searching rawg.io", from_rawg)
+    for name, module in services().items():
+        if not api_on(name) or not hasattr(module, "job"): continue
+        work = module.job(host(), q, art)
+        if not work: continue
+        label = module.INFO["source"]
+        progress[label] = {"state": "busy", "note": work[0], "count": 0}
+        jobs.append((label, work[1]))
 
     def attempt(item):
-        source, label, run = item
+        label, run = item
+        def tried(done, total): progress[label]["note"] = f"Checked {done} of {total} likely page addresses"
         try:
-            found = run()
+            found = run(tried)
             progress[label] = {"state": "done", "note": "", "count": len(found)}
             return found, ""
-        except ValueError as e:
+        except (ValueError, KeyError, TypeError) as e:
             progress[label] = {"state": "failed", "note": "", "count": 0}
-            return [], f"{source}: {e}"
+            return [], f"{label}: {e}"
     if sid: SEARCHES[sid] = progress
     try:
         with ThreadPoolExecutor(max(len(jobs), 1)) as pool: done = list(pool.map(attempt, jobs))
@@ -1621,63 +1699,45 @@ def search_progress(sid):
     return {name: dict(step) for name, step in list(SEARCHES.get(sid, {}).items())}
 
 def match_details(source, mid):
-    if source == "EA":
-        x = ea_page(str(mid))
-        return {k: x[k] for k in ("description", "developer", "publisher", "genre", "releases")}
-    if source == "Steam":
-        if not api_on("steam"): raise ValueError("Steam Web Assets is disabled.")
-        x = fetch("https://store.steampowered.com/api/appdetails?" + urlencode({"appids": int(mid), "l": "english"}))[str(int(mid))]
-        if not x.get("success"): raise ValueError("Steam has no details for this game.")
-        x = x["data"]
-        date = x.get("release_date", {})
-        return {"description": html.unescape(x.get("short_description", "")),
-                "developer": "\n".join(x.get("developers", [])), "publisher": "\n".join(x.get("publishers", [])),
-                "genre": "\n".join(c["description"] for c in x.get("genres", [])),
-                "releases": [] if date.get("coming_soon") or not date.get("date") else [{"date": date["date"], "region": "", "platform": "PC"}]}
-    if source != "RAWG": raise ValueError("This source is no longer supported. Search again and pick another match.")
-    x, dates = rawg(f"games/{int(mid)}"), {}
-    for p in x.get("platforms") or []:
-        day = p.get("released_at") or x.get("released")
-        if day: dates.setdefault(day, []).append(p["platform"]["name"])
-    names = lambda key: [c["name"] for c in x.get(key) or []]
-    return {"description": x.get("description_raw", ""), "developer": "\n".join(names("developers")),
-            "publisher": "\n".join(names("publishers")), "genre": "\n".join(names("genres")),
-            "releases": [{"date": d, "region": "", "platform": ", ".join(p)} for d, p in sorted(dates.items())]}
+    module = by_source(source)
+    if not hasattr(module, "details"): raise ValueError(f"{source} has no game details.")
+    return module.details(host(), mid)
 
-def steam_art(gid, appid, force=False, missing=False):
-    """Downloads Steam's artwork into empty slots, replacing only art an earlier match downloaded."""
-    g, appid, got = find(gid), int(appid), {}
-    if appid and not api_on("steam"): raise ValueError("Steam Web Assets is disabled.")
-    if gid in MOVING: raise ValueError("This game is being moved.")
-    ours = art_rule(g, force, missing)
-    if appid:
-        base = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/"
-        links = {"cover": base + "library_600x900_2x.jpg", "background": base + "library_hero.jpg",
-                 "logo": base + "logo.png", "wide": base + "header.jpg"}
-        try: links["wide"] = fetch("https://store.steampowered.com/api/appdetails?" + urlencode({"appids": appid}))[str(appid)]["data"]["header_image"]
-        except (ValueError, KeyError): pass
-        for slot, link in links.items():
-            if not ours(slot): continue
-            try:
-                with urlopen(Request(link, headers={"User-Agent": "mgl"}), timeout=20) as r: data = r.read()
-            except OSError: continue
-            name = f"steam_{appid}_{slot}" + (".png" if slot == "logo" else ".jpg")
-            (gdir(gid)).mkdir(parents=True, exist_ok=True)
-            (gdir(gid) / name).write_bytes(data)
-            got[slot] = name
-    return keep_art(gid, got, force, missing)
+def install_services(path):
+    """Copies the web service files out of an update zip. One you deleted stays deleted."""
+    seen = set(db.get("services_seen", []))
+    with zipfile.ZipFile(path.strip().strip('"')) as z:
+        for entry in z.namelist():
+            m = re.search(r"(?:^|/)modules/webservices/(\w+\.py)$", entry)
+            if not m: continue
+            name, target = m[1], SERVICE_DIR / m[1]
+            if name in seen and not target.is_file(): continue
+            data = z.read(entry)
+            try: compile(data, name, "exec")
+            except (SyntaxError, ValueError): continue
+            if target.is_file():
+                if target.read_bytes() == data: seen.add(name); continue
+                backup = BACKUPS / VERSION / "webservices"
+                backup.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, backup / name)
+            SERVICE_DIR.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            seen.add(name)
+    with LOCK:
+        db["services_seen"] = sorted(seen)
+        save()
 
-def ea_art(gid, link, force=False, missing=False):
-    """Same rules as Steam. The cover is cut from the key art, since EA's pages have no box art of a set shape."""
-    g, got = find(gid), {}
-    if gid in MOVING: raise ValueError("This game is being moved.")
-    page, ours = ea_page(link), art_rule(g, force, missing)
-    links, art = {}, page["art"].split("?")[0]
-    if art:
-        crop = "?im=AspectCrop=({},{}),xPosition=0.5,yPosition=0.5&w={}"
-        links = {"cover": art + crop.format(2, 3, 600), "background": art, "wide": art + crop.format(92, 43, 920)}
-    if page["logo"]: links["logo"] = page["logo"].split("?")[0]
-    return save_art(gid, "ea_" + plain_name(page["link"].rsplit("/", 1)[1])[:40], links, ea_get, force, missing)
+def restore_services():
+    """Updaters before v0.0.411 didn't copy web services, so take them from the downloaded zip."""
+    if db.get("services_from") == VERSION or not VERSIONS.is_dir(): return
+    for z in VERSIONS.glob("*.zip"):
+        try:
+            if update_info(str(z))["new"] != VERSION: continue
+            install_services(str(z))
+            if services():
+                db["services_from"] = VERSION
+                return save()
+        except (OSError, ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile): continue
 
 def save_art(gid, tag, links, get, force, missing):
     ours, got = art_rule(find(gid), force, missing), {}
@@ -1714,45 +1774,10 @@ def keep_art(gid, got, force, missing):
         save()
     return {"count": len(got)}
 
-KINDS = {"cover": "grids/game/{}?dimensions=600x900", "wide": "grids/game/{}?dimensions=460x215,920x430",
-         "background": "heroes/game/{}", "logo": "logos/game/{}", "icon": "icons/game/{}"}
-
-def sgdb(path):
-    if not api_on("sgdb"): raise ValueError("SteamGridDB is disabled.")
-    if not db.get("sgdb"): raise ValueError("Add your SteamGridDB key in Global Settings, Modules.")
-    return fetch("https://www.steamgriddb.com/api/v2/" + path, headers={"Authorization": "Bearer " + db["sgdb"]}).get("data", [])
-
-def sgdb_pick(gid, slot, link):
-    find(gid)
-    url = urlparse(link)
-    ext = Path(url.path).suffix.lower()
-    if slot not in KINDS or url.scheme != "https" or not (url.hostname or "").endswith(".steamgriddb.com") or ext not in IMG:
-        raise ValueError("That image can't be used.")
-    try:
-        with urlopen(Request(link, headers={"User-Agent": "mgl"}), timeout=30) as r: data = r.read()
-    except OSError: raise ValueError("Couldn't download that image.")
-    with LOCK:
-        g = find(gid)
-        if gid in MOVING: raise ValueError("This game is being moved.")
-        name, old = f"sgdb_{slot}_{hashlib.sha1(data).hexdigest()[:10]}{ext}", g["art"].get(slot, "")
-        (gdir(gid)).mkdir(parents=True, exist_ok=True)
-        (gdir(gid) / name).write_bytes(data)
-        if old and old != name and not Path(old).is_absolute(): (gdir(gid) / old).unlink(missing_ok=True)
-        g["art"][slot] = name
-        save()
-    return {}
-
-def set_sgdb(key):
-    if key.strip():
-        db["sgdb"] = key.strip()
-        if not api_on("sgdb"): api_toggle("sgdb")
-    else: db.pop("sgdb", None)
-    save()
-    return {}
-
 # the program's two files: {part: (label, path under HOME, about)}
 PARTS = {"engine": ("Engine", "modules/engine/mAIO_engine.py", "Runs mgl: your library, launching and moving games."),
-         "web": ("Interface", "modules/web/web_nexus.html", "Everything you see in the mgl window.")}
+         "web": ("Interface", "modules/web/web_nexus.html", "Everything you see in the mgl window."),
+         "steam": ("Steam Integration", "modules/steam/steam_library.py", "Keeps your library in step with the games installed in Steam.")}
 
 def check_part(part, data):
     """Refuses a file that would stop mgl from starting or showing."""
@@ -1762,6 +1787,9 @@ def check_part(part, data):
         if part == "engine":
             compile(data, "mAIO_engine.py", "exec")
             if "class Handler(" not in text or "class Server(" not in text: raise ValueError
+        elif part == "steam":
+            compile(data, "steam_library.py", "exec")
+            if "def sync(" not in text: raise ValueError
         elif "__TOKEN__" not in text: raise ValueError
     except (ValueError, SyntaxError): raise ValueError(f"That file isn't a working mgl {label.lower()}.")
 
@@ -1775,8 +1803,14 @@ def write_parts(files, backup):
             shutil.copy2(target, backup / target.name)
         target.write_bytes(data)
 
+def part_version(path):
+    name = {"mAIO_engine.py": rb"ENGINE_VERSION", "web_nexus.html": rb"INTERFACE_VERSION"}.get(path.name, rb"VERSION")
+    try: m = re.search(name + rb'\s*=\s*"(v[\d.]+)"', path.read_bytes())
+    except OSError: return ""
+    return m[1].decode() if m else ""
+
 def program_files():
-    return {"parts": [{"id": k, "name": name, "about": about, "path": str(HOME / rel), "present": (HOME / rel).is_file()}
+    return {"parts": [{"id": k, "name": name, "about": about, "path": str(HOME / rel), "present": (HOME / rel).is_file(), "version": part_version(HOME / rel)}
                       for k, (name, rel, about) in PARTS.items()],
             "internal": str(HOME / "internal") if (HOME / "internal").is_dir() else ""}
 
@@ -1797,19 +1831,74 @@ def read_update(path):
             names, main = z.namelist(), PARTS["engine"][1]
             found = min((n for n in names if n == main or n.endswith("/" + main)), key=len, default=None)
             base = found[:-len(main)] if found else ""
-            if not found or any(base + rel not in names for _, rel, _ in PARTS.values()): raise ValueError("That zip isn't an mgl update.")
-            files = {part: z.read(base + rel) for part, (_, rel, _) in PARTS.items()}
+            if not found or base + PARTS["web"][1] not in names: raise ValueError("That zip isn't an mgl update.")
+            files = {part: z.read(base + rel) for part, (_, rel, _) in PARTS.items() if base + rel in names}  # older zips lack some
     except (OSError, zipfile.BadZipFile): raise ValueError("That zip couldn't be read.")
-    for part, data in files.items(): check_part(part, data)  # check both before writing either
+    for part, data in files.items(): check_part(part, data)  # check all before writing any
     return files
 
 def update_info(path):
     m = re.search(rb'VERSION[^=\n]*=\s*"(v[\d.]+)"', read_update(path)["engine"])
     return {"current": VERSION, "new": m[1].decode() if m else "unknown"}
 
+def fetch_release():
+    """Reads the latest GitHub release and saves its update zip, if it has one, into the versions folder."""
+    def get(url, wait):
+        with urlopen(Request(url, headers={"User-Agent": "mgl"}), timeout=wait) as r: return r.read()
+    try:
+        release = json.loads(get(RELEASES, 15))
+        zips = [a for a in release["assets"] if a["name"].lower().endswith(".zip")]
+        asset = next((a for a in zips if a["name"].lower().endswith("-update.zip")), None)
+        full = next((a for a in zips if not a["name"].lower().endswith("-update.zip")), None)
+        found = {"path": "", "tag": release.get("tag_name") or "", "date": (release.get("published_at") or "")[:10],
+                 "notes": (release.get("body") or "").strip(),
+                 "full": full and {"name": full["name"], "size": full["size"], "url": full["browser_download_url"]}}
+        if not asset:
+            if full: return found
+            raise ValueError("The latest release has no zip attached.")
+        target = VERSIONS / Path(asset["name"]).name
+        digest = asset.get("digest") or ""
+        good = lambda data: not digest.startswith("sha256:") or hashlib.sha256(data).hexdigest() == digest[7:]
+        have = target.read_bytes() if target.is_file() else None
+        if have is None or len(have) != asset["size"] or not good(have):
+            data = get(asset["browser_download_url"], 60)
+            if len(data) != asset["size"] or not good(data): raise ValueError("The download is damaged. Try again.")
+            part = target.with_suffix(".part")
+            part.write_bytes(data)
+            try: read_update(str(part))
+            except (ValueError, RuntimeError, NotImplementedError):
+                part.unlink()
+                raise ValueError("The zip in the latest release isn't a usable mgl update.")
+            os.replace(part, target)
+        return {**found, "path": str(target)}
+    except HTTPError as e:
+        if e.code == 404: raise ValueError("No releases have been published yet.")
+        if e.code in (403, 429): raise ValueError("GitHub is limiting requests. Try again later.")
+        raise ValueError(f"GitHub returned error {e.code}.")
+    except (OSError, HTTPException, KeyError, TypeError): raise ValueError("Couldn't check online or save the download.")
+
+def release_info(online, path, local, current):
+    """What the latest release says about itself, and its full package if that is newer than this copy."""
+    if not online: return {"tag": "", "date": "", "notes": "", "full": None}
+    digits = re.search(r"\d+(?:\.\d+)+", online["tag"])
+    tagged = tuple(map(int, digits[0].split("."))) if digits else ()
+    mine = bool(path) and path == online["path"]  # the zip offered is the one from this release
+    full = online["full"] if (mine and local > current) or tagged > current else None
+    shown = mine or bool(full)
+    return {"tag": online["tag"] if shown else "", "date": online["date"] if shown else "",
+            "notes": online["notes"] if shown else "", "full": full}
+
+def open_release(url):
+    if not url.startswith("https://github.com/asdfroden/mgl/releases/"): raise ValueError("That isn't an mgl release.")
+    webbrowser.open(url)
+    return {}
+
 def check_updates():
-    """The newest update zip in the versions folder, judged by the version inside it, not its file name."""
+    """Fetches the latest release, then picks the newest zip in the versions folder by the version inside it."""
     VERSIONS.mkdir(exist_ok=True)
+    online, problem = {}, ""
+    try: online = fetch_release()
+    except ValueError as e: problem = str(e)
     number = lambda v: tuple(map(int, v[1:].split(".")))
     newest = None
     for z in VERSIONS.glob("*.zip"):
@@ -1820,12 +1909,50 @@ def check_updates():
         if not newest or key > newest[0]: newest = (key, found, str(z))
     _, new, path = newest or (None, "", "")
     return {"current": VERSION, "new": new, "path": path, "folder": str(VERSIONS),
-            "newer": bool(newest) and newest[0] > number(VERSION)}
+            "newer": bool(newest) and newest[0] > number(VERSION),
+            "problem": problem, **release_info(online, path, newest[0] if newest else (), number(VERSION))}
 
 def update_app(path):
     """Replaces only the program files. Library data, art and other modules are never touched."""
     if MOVING: raise ValueError("A game is moving. Update after it finishes.")
     write_parts(read_update(path), HOME / "backup" / VERSION)
+    install_services(path)
+    return {}
+
+def restore_steam_module():
+    """Updaters before v0.0.408 only copied the engine and interface, so take the module from the downloaded zip."""
+    if (HOME / PARTS["steam"][1]).is_file() or not VERSIONS.is_dir(): return
+    for z in VERSIONS.glob("*.zip"):
+        try:
+            if update_info(str(z))["new"] != VERSION: continue
+            files = read_update(str(z))
+            if "steam" in files: return write_parts({"steam": files["steam"]}, BACKUPS / VERSION)
+        except (OSError, ValueError, RuntimeError, NotImplementedError): continue
+
+STEAM = []  # the Steam module, once loaded
+
+def steam_module():
+    path = HOME / PARTS["steam"][1]
+    if not STEAM:
+        if not path.is_file(): return None
+        spec = importlib.util.spec_from_file_location("mgl_steam", path)
+        module = importlib.util.module_from_spec(spec)
+        try: spec.loader.exec_module(module)
+        except Exception: return None  # a broken module must not stop mgl
+        STEAM.append(module)
+    return STEAM[0]
+
+def steam_call(action, *args):
+    module = steam_module()
+    if not module: raise ValueError("Steam Integration is missing. Add it under Modules, Apps.")
+    return getattr(module, action)(SimpleNamespace(**globals()), *args)
+
+def save_ui(d):
+    """Remembers how you left the settings: which parts are open and the order of the apps."""
+    with LOCK:
+        if isinstance(d.get("folds"), dict): db["folds"] = {str(k): bool(v) for k, v in d["folds"].items()}
+        if isinstance(d.get("app_order"), list): db["app_order"] = [str(x) for x in d["app_order"]]
+        save()
     return {}
 
 def steam_app(folder):
@@ -1870,24 +1997,26 @@ def steam_link(gid):
         save()
     return {}
 
-def set_rawg(key):
+def set_key(name, key):
+    if name not in KEY_NAMES: raise ValueError("That service takes no key.")
     if key.strip():
-        db["rawg"] = key.strip()
-        if not api_on("rawg"): api_toggle("rawg")
-    else: db.pop("rawg", None)
+        db[name] = key.strip()
+        if not api_on(name): api_toggle(name)
+    else: db.pop(name, None)
     save()
     return {}
 
 API = {"update": lambda d: update_app(d["path"]), "steam_app": lambda d: steam_app(d["folder"]), "steam_link": lambda d: steam_link(d["id"]),
-       "sgdb_key": lambda d: set_sgdb(d["key"]), "sgdb_search": lambda d: sgdb("search/autocomplete/" + quote(d["q"], safe="")),
-       "sgdb_images": lambda d: sgdb(KINDS[d["slot"]].format(int(d["game"]))), "sgdb_pick": lambda d: sgdb_pick(d["id"], d["slot"], d["url"]),
-       "steam_art": lambda d: steam_art(d["id"], d["appid"], d.get("force", False), d.get("missing", False)), "match_search": lambda d: match_search(d["q"], d.get("art", False), d.get("sid", "")),
-       "check_updates": lambda d: check_updates(), "art_snapshot": lambda d: art_snapshot(d["id"]), "art_restore": lambda d: art_restore(d["id"]),
+       "service_key": lambda d: set_key(d["name"], d["key"]), "service_call": service_call, "services": lambda d: service_list(),
+       "match_search": lambda d: match_search(d["q"], d.get("art", False), d.get("sid", "")),
+       "check_updates": lambda d: check_updates(), "steam_sync": lambda d: steam_call("sync") if steam_module() else {"changed": False},
+       "steam_state": lambda d: steam_call("state"), "steam_option": lambda d: steam_call("option", d["name"], d.get("appid")), "steam_move": lambda d: steam_call("move", d["id"]), "steam_apply": lambda d: steam_call("apply", d["yes"], d["no"]), "ui": lambda d: save_ui(d),
+       "open_release": lambda d: open_release(d["url"]), "art_snapshot": lambda d: art_snapshot(d["id"]), "art_restore": lambda d: art_restore(d["id"]),
        "search_progress": lambda d: search_progress(d.get("sid", "")), "tool_file": lambda d: tool_file(d["id"], d["tool"]),
-       "web_art": lambda d: web_art(d["id"], d["source"], d["ref"], d.get("missing", False)),
-       "ea_art": lambda d: ea_art(d["id"], d["link"], d.get("force", False), d.get("missing", False)), "match_details": lambda d: match_details(d["source"], d["id"]), "rawg_key": lambda d: set_rawg(d["key"]),
+       "web_art": lambda d: web_art(d["id"], d["source"], d["ref"], d.get("missing", False), d.get("force", False)), "drop_art": lambda d: drop_art(d["id"]), "linked_art": lambda d: linked_art(d["id"]),
+       "match_details": lambda d: match_details(d["source"], d["id"]), 
        "api_toggle": lambda d: api_toggle(d["name"]),
-       "data": lambda d: {**db, "rawg": bool(db.get("rawg")), "sgdb": bool(db.get("sgdb")), "app_icon": icon_stamp()}, "pick": lambda d: pick(d["kind"]), "save": save_game,
+       "data": lambda d: {**db, "rawg": bool(db.get("rawg")), "sgdb": bool(db.get("sgdb")), "app_icon": icon_stamp(), "services": service_list(), **font_state()}, "pick": lambda d: pick(d["kind"]), "save": save_game,
        "info": lambda d: info(d["id"]), "launch": lambda d: launch(d["id"]),
        "move": lambda d: move(d["id"], d["dest"], d.get("keep", True)), "delete": lambda d: delete(d["id"]),
        "moveinfo": lambda d: move_info(d["id"]), "details": lambda d: details(d["id"]), "modules": lambda d: modules(),
@@ -1942,7 +2071,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         if not self.local(): return self.send(403, b"")
         if url.path == "/":
-            html = (HOME / PARTS["web"][1]).read_text("utf-8").replace("__TOKEN__", TOKEN).replace("__SERVER__", VERSION)
+            html = (HOME / PARTS["web"][1]).read_text("utf-8").replace("__TOKEN__", TOKEN).replace("__SERVER__", VERSION).replace("__ENGINE__", ENGINE_VERSION).replace("__RELEASED__", RELEASED)
             return self.send(200, html.encode(), "text/html; charset=utf-8")
         if url.path == "/file" and q.get("t") == TOKEN:
             try:
@@ -1956,11 +2085,19 @@ class Handler(BaseHTTPRequestHandler):
                 f = VIEWS[q["k"]]
                 return self.send(200, f.read_bytes(), TYPES[f.suffix.lower()])
             except (KeyError, OSError): pass
-        if url.path == "/font" and q.get("t") == TOKEN and q.get("name") in font_list():
+        if url.path == "/font" and q.get("t") == TOKEN and q.get("name") in {x["file"] for faces in font_faces().values() for x in faces}:
             f = FONT_DIR / q["name"]
             return self.send(200, f.read_bytes(), FONT_TYPES[f.suffix.lower()])
         if url.path == "/appicon" and q.get("t") == TOKEN and ICON_PNG.is_file():
             return self.send(200, ICON_PNG.read_bytes(), "image/png")
+        if url.path == "/service.js" and q.get("t") == TOKEN:
+            module = services().get(q.get("name"))
+            body = getattr(module, "SCRIPT", "").encode()
+            self.send_response(200 if body else 404)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if url.path == "/launchericon" and q.get("t") == TOKEN:
             try:
                 png = launcher_icon(launcher(q["id"])["path"])
@@ -1980,6 +2117,8 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"  # prevents two copies on Windows
 
+restore_steam_module()
+restore_services()
 fill_store_links()
 fill_exe_icons()
 if db.pop("keys", None): save()

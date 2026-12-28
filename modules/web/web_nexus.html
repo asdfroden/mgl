@@ -43,6 +43,7 @@ input:disabled{opacity:.4;cursor:default}.block h4 label{width:auto}
 #launchers img{width:26px;height:26px;object-fit:contain}#launchers b{font-size:17px}
 .drow input.path-in{flex:3}.drow label{width:130px;align-self:center}
 #info:not(.editing) .block:first-child p{padding-right:36px}
+.md{max-height:35vh;overflow:auto;overflow-wrap:anywhere;margin:8px 0}.md :is(h3,h4,h5,h6){margin:12px 0 6px;font-size:15px}.md h3{font-size:21px}.md h4{font-size:18px}.md :is(ul,ol){margin:6px 0;padding-left:22px}.md li{margin:3px 0}.md a{color:var(--accent)}.md code,.md pre{font-family:Consolas,monospace;background:#8883;border-radius:3px;padding:0 4px}.md pre{padding:8px;overflow:auto}.md blockquote{margin:6px 0;padding-left:10px;border-left:3px solid var(--accent)}.ver{color:var(--accent);font-weight:800}.gone{opacity:.6;font-style:italic}.newver{font-size:30px;line-height:1.2}.kind{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.06em;padding:3px 8px;border-radius:4px;background:var(--accent);color:var(--on,var(--bg))}.kind.full{background:#5ee0a0;color:#111}.card{border:1px solid var(--accent);border-radius:6px;padding:12px;margin:12px 0}.card.full{border-color:#5ee0a0}.tag{display:inline-block;border:1px solid var(--accent);border-radius:12px;padding:1px 10px;font-weight:700;font-size:13px}
 .stress{font-style:italic;font-weight:800;color:var(--accent)}
 .mod{border-top:1px solid color-mix(in srgb,var(--text) 20%,transparent);padding:6px 0}.mod a{color:var(--accent)}
 .mod .row input{flex:1 1 140px;min-width:0}
@@ -159,7 +160,9 @@ aside{overflow:hidden}#list{display:flex;flex-direction:column;gap:8px;flex:1;mi
 <div id="msg" role="status"></div><div id="notes" hidden></div>
 <dialog id="viewer"><header><span></span><button id="vback" class="push" hidden>← Back</button><a class="btn" target="_blank" rel="noreferrer" hidden>Open in browser</a><button aria-label="Close window">✕</button></header><div id="vbody"><i class="spin" aria-hidden="true" hidden></i><iframe title="Viewer" referrerpolicy="no-referrer"></iframe></div></dialog>
 <script>
-const VERSION="v0.0.404", SERVER="__SERVER__", TOKEN="__TOKEN__", $=s=>document.querySelector(s);
+const INTERFACE_VERSION="v0.0.411";  // goes up only when this file changes
+const NEEDS_ENGINE="v0.0.411";  // the oldest engine this interface works with
+const VERSION="__SERVER__", ENGINE="__ENGINE__", RELEASED="__RELEASED__", TOKEN="__TOKEN__", $=s=>document.querySelector(s);
 const SLOTS={cover:"Cover art",background:"Background",logo:"Logo",wide:"Wide art",icon:"Icon",manual:"Manual"};
 const DEF={launchers:[],drives:[{letter:"C",name:"",type:"SSD",color:"#5ee0a0"},{letter:"D",name:"",type:"HDD",color:"#ffd166"}],bg:"#171a2b",panel:"#21253b",text:"#e8e9f3",accent:"#ffb547",tile:170,style:"cover",font:'Bahnschrift,"Segoe UI",sans-serif'};
 const PRESETS={Dusk:{bg:"#171a2b",panel:"#21253b",text:"#e8e9f3",accent:"#ffb547"},Steam:{bg:"#1b2838",panel:"#171d25",text:"#c7d5e0",accent:"#66c0f4"},Light:{bg:"#f2f4f8",panel:"#ffffff",text:"#1d2233",accent:"#3451c7"},Violet:{bg:"#1a1429",panel:"#261d3b",text:"#ece7f7",accent:"#a77bff"},Forest:{bg:"#132019",panel:"#1c2e24",text:"#e3eee6",accent:"#8bd49c"}};
@@ -227,9 +230,9 @@ async function api(name,body={}){
   finally{done()}
 }
 const fontValue=n=>`"mgl-${n}",sans-serif`;
-function loadFonts(list){
+function loadFonts(faces){
   let style=$("#fontcss");if(!style){style=document.createElement("style");style.id="fontcss";document.head.appendChild(style)}
-  style.textContent=list.map(n=>`@font-face{font-family:"mgl-${n}";src:url("/font?name=${encodeURIComponent(n)}&t=${TOKEN}")}`).join("");
+  style.textContent=Object.entries(faces||{}).flatMap(([n,files])=>files.map(f=>`@font-face{font-family:"mgl-${n}";src:url("/font?name=${encodeURIComponent(f.file)}&t=${TOKEN}")${f.weight?`;font-weight:${f.weight};font-style:${f.style};font-stretch:${f.stretch}`:""}}`)).join("");
 }
 function theme(s){
   const r=document.documentElement.style;
@@ -261,7 +264,7 @@ function dailyPicks(games){
 }
 function sidebar(games){
   games=games.filter(g=>!offline[g.id]);
-  const item=g=>`<button class="item ${g.id===sel?"on":""}" data-id="${g.id}">${g.art.icon?`<img src="${url(g,"icon")}" alt="">`:""}<span>${esc(g.name)}</span></button>`;
+  const item=g=>`<button class="item ${g.id===sel?"on":""}" data-id="${g.id}">${g.art.icon?`<img src="${url(g,"icon")}" alt="">`:""}<span>${esc(g.name)}${g.steam_missing?' <small class="gone">not installed</small>':""}</span></button>`;
   const sets=new Map();
   for(const g of visible()){const n=(g.collection||"").trim(), k=n.toLowerCase();if(n)sets.set(k,[n,(sets.get(k)?.[1]||0)+1])}
   const group=(name,body,buttons="")=>`<details class="group" data-group="${name}" ${folded[name]?"":"open"}><summary>${name}${buttons}</summary>${body}</details>`;
@@ -319,20 +322,21 @@ function render(){
   <div class="section"><h4>Logo</h4><div class="row toolbar logo-row">${g.art.logo?'<button data-do="croplogo">Crop</button>':""}<button data-do="resetlogo">Reset Position</button>${g.art.logo?`<label for="ls">Size</label><input type="range" id="ls" min="5" max="100" value="${sizePct(g)}">${pctBox("ls",sizePct(g))}`:""}${g.art.logo?`<label><input type="checkbox" id="lsh" ${g.logo_shadow?"checked":""}> Enhance</label><span id="fx" ${g.logo_shadow?"":"hidden"}>${[["Shadow",false],["Glow",true]].map(([t,v])=>`<button class="seg" data-do="glow" data-i="${v?1:""}" aria-pressed="${!!g.shadow_glow===v}">${t}</button>`).join("")}<label for="lso">Opacity</label><input type="range" id="lso" min="5" max="100" value="${shadowOpacity(g)}">${pctBox("lso",shadowOpacity(g))}</span>`:""}</div></div>
   <div class="section" id="assets"></div><div class="section" id="extras"></div>`:""}
   <div id="tools"></div><div id="info"></div>`;
-  assets(g);$("#assets")?.insertAdjacentHTML("beforeend",`<div class="row">${apiOn("sgdb")?'<button data-do="sgdb">Browse SteamGridDB</button>':""}${canPull()?'<button data-do="pull">Pull from Services</button>':""}<button data-do="reseticon">Reset Icon</button>${Object.keys(g.art).some(k=>k!=="manual")?'<button class="push" data-do="clearassets">Remove all assets</button>':""}</div>`);extras(g);linkButtons(g);tools(g);playState();
+  assets(g);$("#assets")?.insertAdjacentHTML("beforeend",`<div class="row">${webList().filter(s=>s.button&&apiOn(s.id)).map(s=>`<button data-do="service" data-i="${s.id}">${esc(s.button)}</button>`).join("")}${canPull()?'<button data-do="pull">Pull from Services</button>':""}<button data-do="reseticon">Reset Icon</button>${Object.keys(g.art).some(k=>k!=="manual")?'<button class="push" data-do="clearassets">Remove all assets</button>':""}</div>`);extras(g);linkButtons(g);tools(g);playState();
   if(edit&&unlocked!==g.id)for(const x of m.querySelectorAll(".toolbar :is(input,select,button),.section :is(input,select,button)"))if(x.dataset.do!=="editassets")x.disabled=true;
   info(g);badge(g);showSize(g.id);tint(g);
   if(edit)gameColor(g).then(c=>{if($("#pc"))$("#pc").value=c});
 }
 const apiOn=n=>!(db.apis_off||[]).includes(n);
-const WEB={Steam:["steam","Steam","Search, game details, artwork and installed-game detection. No key needed."],
-  Epic:["epic","Epic Games","Artwork found through egdata.app, a community database of the Epic Games Store (not run by Epic). No key needed."],
-  GOG:["gog","GOG Galaxy","Cover, background and wide art from GOG's store. No key needed."],
-  Ubisoft:["ubisoft","Ubisoft Connect","Background and wide art from a ubisoft.com page link you paste. No key needed."],
-  EA:["ea","EA App","Game details and artwork read from ea.com. No key needed."],
-  "Battle.net":["battlenet","Battle.net","Background and wide art from a blizzard.com or battle.net page link you paste. No key needed."]};
-const canPull=()=>Object.values(WEB).some(([n])=>apiOn(n));
-const canSearch=()=>apiOn("steam")||apiOn("ea")||!!db.rawg&&apiOn("rawg");
+const SERVICE_WINDOWS={};  // windows that a web service module brings with it
+const webList=()=>db.services||[], usable=s=>apiOn(s.id)&&(!s.key||db[s.id]);
+const bySource=n=>webList().find(s=>s.source===n);
+const canPull=()=>webList().some(s=>s.art&&usable(s));
+const canSearch=()=>webList().some(s=>s.info&&usable(s));
+async function serviceWindow(sid,g){
+  if(!SERVICE_WINDOWS[sid])await new Promise((done,fail)=>{const x=document.createElement("script");x.src=`/service.js?name=${sid}&t=${TOKEN}`;x.onload=done;x.onerror=fail;document.head.appendChild(x)});
+  SERVICE_WINDOWS[sid]?.(g);
+}
 const folderName=g=>g.folder.replace(/[\\/]+$/,"").split(/[\\/]/).pop();
 const service=g=>g.service==="Ubisoft Connect (Uplay)"?"Uplay":g.service||"Local";
 const PANEL={tools:[],mods:[],color:"",service:"",logo_pos:null,logo_size:null,logo_shadow:false,shadow_opacity:80,shadow_glow:false,store:"",store_status:""};
@@ -343,7 +347,7 @@ function show(name,id=sel){
 function playState(){
   const b=$('[data-do="play"]');if(!b)return;
   b.disabled=running.has(sel)||starting.has(sel);
-  b.textContent=running.has(sel)?"Running":starting.has(sel)?"Launching…":"▶ Play";
+  b.textContent=running.has(sel)?"Running":starting.has(sel)?"Launching…":db.games.find(x=>x.id===sel)?.steam_missing?"Install in Steam":"▶ Play";
   b.classList.toggle("loading",!running.has(sel)&&starting.has(sel));
 }
 function driveWatch(now){
@@ -355,6 +359,51 @@ function driveWatch(now){
   if(!first&&news.length)say(news.join(" "),true);
   if(offline[sel])sel=editing=null;
   sizes={};render();
+}
+let steamStale=false, steamPending=[];
+const steamTold=new Set(), steamLater=new Set(), steamKey=x=>x.kind+x.appid;
+const busyEditing=()=>editing||toolsOpen||infoEdit||unlocked||modsEdit||document.querySelector("dialog[open]");
+function steamPrompt(items){
+  const part=(kind,title,about)=>{const list=items.filter(x=>x.kind===kind);return list.length?`<h4>${title}</h4><p class="path">${about}</p>${list.map(x=>`<p><label><input type="checkbox" style="width:auto" checked data-key="${steamKey(x)}"> ${esc(x.name)}</label></p>`).join("")}`:""};
+  const d=modal(`<h3>Steam library changed</h3>${part("installed","Installed in Steam","Ticked games are added to mgl.")}${part("uninstalled","Uninstalled in Steam","Ticked games are marked not installed. Their art and details are kept.")}<p class="path">Unticked games are left as they are, and you won't be asked again until Steam changes.</p><div class="row"><button class="go" id="ok">Update mgl</button><button id="no">Not now</button></div>`);
+  let answered=false;
+  d.onclose=()=>{if(!answered)items.forEach(x=>steamLater.add(steamKey(x)))};
+  d.onclick=async e=>{
+    const id=e.target.closest("button")?.id;
+    if(id==="no")d.close();
+    if(id!=="ok")return;
+    const yes={installed:[],uninstalled:[]}, no={installed:[],uninstalled:[]};
+    for(const x of items)(d.querySelector(`[data-key="${steamKey(x)}"]`).checked?yes:no)[x.kind].push(x.appid);
+    answered=true;d.close();
+    await api("steam_apply",{yes,no});
+    db=await api("data");sizes={};render();say("Library updated from Steam.");
+  };
+}
+function steamReview(){
+  const items=steamPending.filter(x=>!steamLater.has(steamKey(x)));
+  if(items.length&&!busyEditing())steamPrompt(items);
+}
+async function steamWatch(){
+  try{
+    const r=await fetch("/api/steam_sync",{method:"POST",headers:{"X-Token":TOKEN},body:"{}"});
+    if(r.ok){
+      const got=await r.json();if(got.changed)steamStale=true;
+      steamPending=Object.entries(got.pending||{}).flatMap(([kind,list])=>list.map(x=>({...x,kind})));
+      const keys=new Set(steamPending.map(steamKey));
+      for(const set of [steamTold,steamLater])for(const k of set)if(!keys.has(k))set.delete(k);
+      const news=steamPending.filter(x=>!steamTold.has(steamKey(x)));
+      if(news.length){
+        news.forEach(x=>steamTold.add(steamKey(x)));
+        const [x]=news;
+        say(news.length===1?`Steam: ${x.name} was ${x.kind}.`:`Steam: ${news.length} games were installed or uninstalled.`,true,{label:"Review",run:()=>{steamLater.clear();hideToast(false);steamReview()}});
+      }
+    }
+    if(steamStale&&!busyEditing()){
+      db=await api("data");steamStale=false;sizes={};if(sel&&!db.games.some(g=>g.id===sel))sel=null;render();
+    }
+    steamReview();
+  }catch(e){}
+  setTimeout(steamWatch,10000);
 }
 async function poll(){
   try{
@@ -522,6 +571,15 @@ async function chooseMove(g){
   const option=i.link?`<p>This game has a folder link at <span class="path">${esc(i.link)}</span>. The link will follow the game, or be removed if you move the game back there.</p>`
     :i.module?`<p><label><input type="checkbox" id="keep" checked> Keep launchers working (leave a folder link here)</label></p>`
     :`<p class="path">Install the Game Mover module (Settings, Modules) to leave a folder link for launchers.</p>`;
+  if(i.appid){
+    const d=modal(`<h3>Move ${esc(g.name)} with Steam</h3><p class="path">From ${esc(g.folder)}</p><p>mgl opens this game's Properties in Steam. There, choose <b>Installed Files → Move install folder</b>.</p><p>When Steam finishes, mgl picks up the new location.</p><div class="row"><button class="go" id="ok">Open in Steam</button><button id="no">Cancel</button></div>`);
+    d.onclick=async e=>{
+      const b=e.target.closest("button");if(!b)return;
+      if(b.id==="ok")await api("steam_move",{id:g.id});
+      d.close();
+    };
+    return;
+  }
   const d=modal(`<h3>Move ${esc(g.name)}</h3><p class="path">From ${esc(g.folder)}</p>
   ${i.steam?`<div class="warn" role="alert"><p><b>This is a Steam game.</b> It's better to move it with the Steam app, so Steam keeps track of where it is.</p><p>In Steam: right-click the game → Properties → Installed Files → Move install folder.</p></div>`:""}
   <div class="row"><input type="text" id="dest" aria-label="Move into folder" placeholder="Move into this folder"><button id="br">Browse</button></div>
@@ -561,7 +619,7 @@ async function moveGame(g,dest,keep){
   say(result,true);
 }
 async function fillArt(g,ref,source){
-  const name=WEB[source][1];
+  const name=bySource(source)?.name||source;
   try{const r=await api("web_art",{id:g.id,source,ref,missing:true});say(r.count?`Added ${r.count} missing image${r.count>1?"s":""} from ${name}.`:`${name} had nothing for the empty slots.`)}
   finally{db=await api("data");render()}
 }
@@ -569,9 +627,7 @@ const artFull=g=>["cover","background","logo","wide"].every(k=>g.art[k]);
 // linked services first; anything still empty is searched across all of them
 async function pullServices(g){
   if(artFull(g))return say("No artwork is missing.");
-  const steam=g.steam_appid||(g.match?.source==="Steam"&&g.match.id)||g.service_cmd?.match(/^steam:\/\/rungameid\/(\d+)/)?.[1];
-  for(const [source,ref] of [["Steam",steam],["EA",g.match?.source==="EA"&&g.match.id]]){
-    if(!ref||!apiOn(WEB[source][0]))continue;
+  for(const [source,ref] of await api("linked_art",{id:g.id})){
     try{await fillArt(g,ref,source)}catch(e){}
     g=db.games.find(x=>x.id===g.id);if(!g||artFull(g))return;
   }
@@ -583,9 +639,9 @@ const USED={RAWG:"used_rawg",Steam:"used_steam",EA:"used_ea"};
 function matchDialog(g,field){
   if(!(field==="art"?canPull():canSearch()))return say("Turn on a service in Global Settings, Modules.");
   let found=[],pickd=null,info_=null,run=0;
-  const d=modal(`<h3>${field?`Fill ${FIELDS[field]}`:`Fill information for ${esc(g.name)}`}</h3><div class="row"><input type="text" id="mq" aria-label="Search title" value="${esc(g.name.replace(/[([].*?[)\]]/g,"").trim())}"><button id="mgo">Search</button></div><p class="path">${field==="art"?"For Ubisoft Connect, Battle.net or an EA game that isn't found, paste its page link in the box.":"For an EA game that isn't found, paste its ea.com page link in the box."}</p><div id="mout"></div><div class="row"><button id="mclose">Cancel</button></div>`);
+  const d=modal(`<h3>${field?`Fill ${FIELDS[field]}`:`Fill information for ${esc(g.name)}`}</h3><div class="row"><input type="text" id="mq" aria-label="Search title" value="${esc(g.name.replace(/[([].*?[)\]]/g,"").trim())}"><button id="mgo">Search</button></div>${webList().filter(s=>s.hint&&apiOn(s.id)&&(field==="art"||s.info)).map(s=>`<p class="path">${esc(s.hint)}</p>`).join("")}<div id="mout"></div><div class="row"><button id="mclose">Cancel</button></div>`);
   const out=$("#mout");
-  const list=errors=>{out.innerHTML=(errors||[]).map(e=>`<p class="path">${esc(e)}</p>`).join("")+(found.some(r=>r.source==="RAWG")?'<p class="path">RAWG results from <a href="https://rawg.io" target="_blank" rel="noreferrer" style="color:var(--accent)">rawg.io</a></p>':"")+(found.map((r,n)=>`<div class="row"><button class="item" data-n="${n}">${r.image?`<img src="${esc(r.image)}" alt="" style="width:64px;height:auto">`:""}<span>${esc(r.name)}${r.year?` (${r.year})`:""}, ${r.source}</span></button></div>`).join("")||"<p>No matches. Try another title.</p>")};
+  const list=errors=>{out.innerHTML=(errors||[]).map(e=>`<p class="path">${esc(e)}</p>`).join("")+webList().filter(s=>s.key&&s.site&&found.some(r=>r.source===s.source)).map(s=>`<p class="path">${esc(s.source)} results from <a href="${esc(s.site)}" target="_blank" rel="noreferrer" style="color:var(--accent)">${esc(s.site.replace("https://",""))}</a></p>`).join("")+(found.map((r,n)=>`<div class="row"><button class="item" data-n="${n}">${r.image?`<img src="${esc(r.image)}" alt="" style="width:64px;height:auto">`:""}<span>${esc(r.name)}${r.year?` (${r.year})`:""}, ${r.source}</span></button></div>`).join("")||"<p>No matches. Try another title.</p>")};
   const search=async()=>{
     const q=$("#mq").value.trim(), mine=++run, sid=Date.now().toString(36)+Math.random().toString(36).slice(2,7), began=Date.now();
     found=[];
@@ -631,7 +687,7 @@ function matchDialog(g,field){
     try{info_=field==="art"?{description:"",developer:"",publisher:"",genre:"",releases:[]}:await api("match_details",{source:r.source,id:r.id})}
     catch(err){return list()}
     info_.releases=info_.releases.map(x=>({...x,date:isoDate(x.date)||x.date}));
-    const art=pickd.source!=="RAWG"?`<p><label><input type="checkbox" id="mart" checked> Use ${pickd.source} artwork (art you chose yourself is kept)</label></p>`:"";
+    const art=bySource(pickd.source)?.art?`<p><label><input type="checkbox" id="mart" checked> Use ${pickd.source} artwork (art you chose yourself is kept)</label></p>`:"";
     const note=blank(g).length?`Only the blank boxes are filled: ${blank(g).join(", ")}.`:"No boxes are blank, so no text will change.";
     const has=field==="art"||field&&(field==="all"?INFO.some(k=>info_[k]?.length):value().length);
     const single=field&&field!=="all"&&field!=="art";
@@ -653,18 +709,21 @@ function matchDialog(g,field){
     }
     if(Object.keys(filled).length)g[USED[pickd.source]]=true;
     if(g.name===folderName(g)||g.name===g.match?.name)g.name=pickd.name;
-    if(pickd.source==="Steam"){
-      const page="https://store.steampowered.com/app/", old_=g.match?.source==="Steam"?page+g.match.id+"/":null;
-      if(!g.store?.trim()||(old_&&g.store.startsWith(old_))){const slug=pickd.name.replace(/[^A-Za-z0-9]+/g,"_").replace(/^_+|_+$/g,"");g.store=page+pickd.id+"/"+(slug?slug+"/":"")}
+    const template=bySource(pickd.source)?.store;
+    if(template){
+      const make=(id,name)=>template.replace("{id}",id).replace("{slug}/",name?name.replace(/[^A-Za-z0-9]+/g,"_").replace(/^_+|_+$/g,"")+"/":"");
+      const before=g.match?.source===pickd.source?make(g.match.id,""):null;
+      if(!g.store?.trim()||(before&&g.store.startsWith(before)))g.store=make(pickd.id,pickd.name);
     }
-    if(pickd.source==="EA"&&(!g.store?.trim()||(g.match?.source==="EA"&&g.store===g.match.id)))g.store=pickd.id;
     g.match={source:pickd.source,id:pickd.id,name:pickd.name,filled:{...g.match?.filled,...JSON.parse(JSON.stringify(filled))}};
     clearTimeout(pending[g.id]);await api("meta",metaBody(g));
     if(pickd.source==="Steam")await api("steam_link",{id:g.id});
-    const art=$("#mart")?.checked, appid=art?pickd.id:0;
+    const art=$("#mart")?.checked;
     d.close();if(art)say(`Downloading ${pickd.source} artwork…`);
-    const ea=art&&pickd.source==="EA";
-    try{if(art||(pickd.source==="RAWG"&&apiOn("steam"))){const r=await api(ea?"ea_art":"steam_art",ea?{id:g.id,link:pickd.id}:{id:g.id,appid});if(art)say(r.count?`${pickd.source} artwork added.`:"No new artwork was added.")}}
+    try{
+      if(art){const r=await api("web_art",{id:g.id,source:pickd.source,ref:pickd.id});say(r.count?`${pickd.source} artwork added.`:"No new artwork was added.")}
+      else if(!bySource(pickd.source)?.art)await api("drop_art",{id:g.id});
+    }
     finally{db=await api("data");render()}
   };
   d.onkeydown=e=>{if(e.key==="Enter"&&e.target.id==="mq")search()};
@@ -742,25 +801,6 @@ function cropDialog(g){
       await send(canvas.toDataURL("image/png"));
     }
   };
-}
-function sgdbDialog(g){
-  let game=0,shots=[],slot="cover";
-  const d=modal(`<h3>SteamGridDB: ${esc(g.name)}</h3><div class="row"><input type="text" id="sq" aria-label="Search title" value="${esc(g.name)}"><button id="sgo">Search</button></div><div id="sout"></div><div class="row"><button id="sclose">Done</button></div>`);
-  d.className="large";const out=$("#sout");
-  const busy=t=>out.innerHTML=`<p class="searching" role="status"><i class="spin" aria-hidden="true"></i><span>${esc(t)}</span></p>`;
-  const search=async()=>{const q=$("#sq").value.trim();busy(`Searching SteamGridDB for ${q}…`);const r=await api("sgdb_search",{q});out.innerHTML=r.slice(0,8).map(x=>`<div class="row"><button data-game="${x.id}">${esc(x.name)}</button></div>`).join("")||"<p>No matches. Try another title.</p>"};
-  const show_=async()=>{busy(`Loading ${SLOTS[slot].toLowerCase()} images from SteamGridDB…`);shots=(await api("sgdb_images",{game,slot})).slice(0,24);
-    out.innerHTML=`<div class="tabs">${Object.keys(SLOTS).filter(k=>k!=="manual").map(k=>`<button class="seg" data-slot="${k}" aria-pressed="${k===slot}">${SLOTS[k]}</button>`).join("")}</div><div class="cards">${shots.map((x,n)=>`<button data-shot="${n}" aria-label="Use image ${n+1}"><img src="${esc(x.thumb)}" alt="" style="width:100%;max-height:200px;object-fit:contain"></button>`).join("")||"<p>No images for this type.</p>"}</div>`};
-  d.onkeydown=e=>{if(e.key==="Enter"&&e.target.id==="sq")search()};
-  d.onclick=async e=>{
-    const b=e.target.closest("button");if(!b)return;
-    if(b.id==="sclose")d.close();
-    if(b.id==="sgo")await search();
-    if(b.dataset.game){game=+b.dataset.game;await show_()}
-    if(b.dataset.slot){slot=b.dataset.slot;await show_()}
-    if(b.dataset.shot){await api("sgdb_pick",{id:g.id,slot,url:shots[b.dataset.shot].url});db=await api("data");g=db.games.find(x=>x.id===g.id);render();say(SLOTS[slot]+" updated.")}
-  };
-  search();
 }
 async function removeGame(g){
   if(!confirm(`Remove ${g.name} from the library? Game files stay on disk.`))return;
@@ -1142,17 +1182,56 @@ async function iconImages(file){
     });
   }finally{URL.revokeObjectURL(src)}
 }
-function updateWindow(found){  // found: a newer version from the versions folder
+const niceDate=s=>new Date(s+"T00:00").toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"});
+function markdown(text){  // the parts of GitHub's formatting that release notes use; everything is escaped first
+  const inline=s=>{
+    const kept=[], keep=h=>`\u0000${kept.push(h)-1}\u0000`, link=(u,t)=>keep(`<a href="${esc(u)}" target="_blank" rel="noreferrer">${t}</a>`);
+    s=s.replace(/`([^`]+)`/g,(_,c)=>keep(`<code>${esc(c)}</code>`)).replace(/\\([\\`*_{}\[\]()#+\-.!~>|])/g,(_,c)=>keep(esc(c)))
+      .replace(/!?\[([^\]]*)\]\((https?:\/\/[^\s)]+)[^)]*\)/g,(_,t,u)=>link(u,esc(t||u))).replace(/https?:\/\/[^\s<>()]*[^\s<>().,;:!?*_]/g,u=>link(u,esc(u)));
+    return esc(s).replace(/\*\*\*(.+?)\*\*\*/g,"<b><i>$1</i></b>").replace(/\*\*(.+?)\*\*/g,"<b>$1</b>").replace(/(^|\W)__(.+?)__(?!\w)/g,"$1<b>$2</b>")
+      .replace(/\*(?!\s)([^*]+?)\*/g,"<i>$1</i>").replace(/(^|\W)_(?!\s)([^_]+?)_(?!\w)/g,"$1<i>$2</i>").replace(/~~(.+?)~~/g,"<s>$1</s>")
+      .replace(/\u0000(\d+)\u0000/g,(_,n)=>kept[n]).replace(/\u0000(\d+)\u0000/g,(_,n)=>kept[n]);
+  };
+  let out="", para=[], code=null;
+  const lists=[], flush=()=>{if(para.length)out+=`<p>${para.map(inline).join("<br>")}</p>`;para=[]};
+  const close=(indent=-1)=>{while(lists.length&&lists.at(-1).indent>indent)out+=`</li></${lists.pop().tag}>`};
+  for(const line of String(text).replace(/<!--[\s\S]*?-->/g,"").replace(/<br\s*\/?>/gi,"\n").split(/\r?\n/)){
+    let m;
+    if(code!==null){if(/^\s*```/.test(line)){out+=`<pre>${esc(code.join("\n"))}</pre>`;code=null}else code.push(line);continue}
+    if(/^\s*```/.test(line)){flush();close();code=[]}
+    else if(m=line.match(/^\s{0,3}(#{1,6})\s+(.*?)[\s#]*$/)){flush();close();const n=Math.min(6,Math.max(3,m[1].length+1));out+=`<h${n}>${inline(m[2])}</h${n}>`}
+    else if(/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)){flush();close();out+="<hr>"}
+    else if(m=line.match(/^(\s*)([-*+•]|\d+[.)])\s+(.*)$/)){
+      flush();const indent=m[1].length, tag=/\d/.test(m[2])?"ol":"ul";close(indent);
+      if(lists.at(-1)?.indent===indent&&lists.at(-1).tag!==tag)out+=`</li></${lists.pop().tag}>`;
+      if(lists.at(-1)?.indent===indent)out+="</li>";
+      else{lists.push({indent,tag});out+=tag==="ol"?`<ol start="${parseInt(m[2])}">`:"<ul>"}
+      out+=`<li>${inline(m[3].replace(/^\[ \]/,"☐").replace(/^\[x\]/i,"☑"))}`;
+    }
+    else if(m=line.match(/^\s*>\s?(.*)$/)){flush();close();out+=`<blockquote>${inline(m[1])}</blockquote>`}
+    else if(!line.trim())flush();
+    else if(lists.length&&/^\s+/.test(line))out+=`<br>${inline(line.trim())}`;
+    else{close();para.push(line)}
+  }
+  if(code!==null)out+=`<pre>${esc(code.join("\n"))}</pre>`;
+  flush();close();return out;
+}
+function updateWindow(found){  // found: what "Check for updates" turned up
   const d=document.createElement("dialog");document.body.appendChild(d);
-  d.innerHTML=`<h3>${found?"Update available":"Update from zip"}</h3><p>Current version: ${VERSION}</p><div class="row"><button id="uzip">Choose zip</button></div><p class="path" id="ufile"></p><p id="ustate" role="status">Choose an mgl update zip.</p><div class="row"><button class="go" id="ugo" disabled>Update and restart</button><button id="uno">Cancel</button></div>`;
+  const version=found&&(found.newer?found.new:found.tag);
+  const about=found?`<p class="ver newver">${esc(version)}</p><p>You have ${VERSION}${found.date?` · released ${niceDate(found.date)}`:""}</p>${found.tag||found.notes?`<p>${found.tag?`<span class="tag">${esc(found.tag)}</span>`:""}</p><div class="md">${markdown(found.notes)}</div>`:""}`:`<p>Current version: ${VERSION}</p>`;
+  const update=`<div class="card"><span class="kind">UPDATE</span><p><b>Program files only:</b> engine, interface and modules. Your library and settings stay.</p><div class="row"><button id="uzip">Choose zip</button></div><p class="path" id="ufile"></p><p id="ustate" role="status">Choose an mgl update zip.</p><div class="row"><button class="go" id="ugo" disabled>Update and restart</button></div></div>`;
+  const full=found&&found.full?`<div class="card full"><span class="kind full">FULL RELEASE</span><p><b>The whole app, including mgl.exe.</b> Downloads in your browser; you install it yourself.</p><p class="path">${esc(found.full.name)} (${(found.full.size/1048576).toFixed(1)} MB)</p><div class="row"><button id="ufull">Download full release</button></div></div>`:"";
+  d.innerHTML=`<h3>${found?"Update available":"Update from zip"}</h3>${about}${!found||found.newer?update:""}${full}<div class="row"><button id="uno">Cancel</button></div>`;
   const q=id=>d.querySelector("#"+id), state=t=>{q("ustate").textContent=t;q("ustate").classList.toggle("loading",t.endsWith("…"))};
   let path="", busy=false;
-  if(found){path=found.path;q("ugo").disabled=false;q("ufile").textContent=path;state(`${found.new} is available. Update mgl from ${found.current} and restart? Unsaved settings are lost.`)}
+  if(found&&found.newer){path=found.path;q("ugo").disabled=false;q("ufile").textContent=path;state(`Update mgl from ${found.current} to ${found.new} and restart? Unsaved settings are lost.`)}
   d.oncancel=e=>{if(busy)e.preventDefault()};
   d.onclose=()=>d.remove();
   d.onclick=async e=>{
     e.stopPropagation();const id=e.target.closest("button")?.id;
     if(id==="uno")d.close();
+    if(id==="ufull"){await api("open_release",{url:found.full.url}).catch(()=>{});return}
     try{
       if(id==="uzip"){
         const picked=(await api("pick",{kind:"zip"})).path;if(!picked)return;
@@ -1177,16 +1256,30 @@ function prefs(){
   let tab="general", mods=null, disk=null, wiping=false;
   const state=(n,ready)=>!ready?"Not set up":apiOn(n)?"Enabled":"Disabled";
   const toggle=(n,ready)=>`<button data-api="${n}" ${ready?"":"disabled"}>${apiOn(n)?"Disable":"Enable"}</button>`;
-  const webCards=()=>Object.values(WEB).map(([n,title,about])=>`<div class="section"><h4>${title} Web Assets <small>${state(n,true)}</small></h4><p class="path">${about}</p><div class="row">${toggle(n,true)}</div></div>`).join("");
-  const keyCard=(n,title,input,save,link)=>`<div class="section"><h4>${title} <small>${state(n,db[n])}</small></h4><div class="row">${db[n]
+  const none='<p class="path">None installed. Their files go in modules/webservices.</p>';
+  const webCards=()=>webList().filter(x=>x.group==="assets").map(x=>`<div class="section"><h4>${esc(x.name)} Web Assets <span class="ver">${esc(x.version)}</span> <small>${state(x.id,true)}</small></h4><p class="path">${esc(x.about)}</p><div class="row">${toggle(x.id,true)}</div></div>`).join("")||none;
+  const keyCard=x=>{const n=x.id,title=esc(x.name),link=esc(x.key);return `<div class="section"><h4>${title} <span class="ver">${esc(x.version)}</span> <small>${state(n,db[n])}</small></h4><div class="row">${db[n]
     ?`<input type="password" aria-label="${title} API key (saved)" value="saved-api-key-hidden" disabled>${toggle(n,true)}<button data-delkey="${n}">Remove key</button>`
-    :`<input type="password" id="${input}" aria-label="${title} API key" placeholder="API key"><button id="${save}">Save key</button>${toggle(n,false)}`}<a class="btn push" href="${link}" target="_blank" rel="noreferrer">Get a key</a></div></div>`;
-  let program=null;
-  const fold=(key,title,body)=>`<details class="fold" data-fold="${key}" ${folded[key]?"":"open"}><summary>${title}</summary>${body}</details>`;
-  const programList=()=>!program?"":fold("program","Core",program.parts.map(p=>`<div class="section"><h4>${esc(p.name)} <small><i class="light ${p.present?"":"off"}" aria-hidden="true"></i>${p.present?"Active":"Missing"}</small></h4><p>${esc(p.about)}</p><p class="path">${esc(p.path)}</p><div class="row"><button data-part="${p.id}">Replace</button></div></div>`).join("")+(program.internal?`<div class="section"><h4>Internal <small><i class="light" aria-hidden="true"></i>Active</small></h4><p>Required. mgl won't run without this folder.</p><p class="path">${esc(program.internal)}</p></div>`:""));
-  const moduleList=()=>!mods?`<p>${waiting("Loading…")}</p>`:programList()+fold("apps","Apps",mods.map(m=>`<div class="section"><h4>${esc(m.name)} <small>by ${esc(m.author)}</small> <small>· ${m.installed?(m.enabled?"Installed":"Installed, disabled"):"Not installed"}${m.config?" · settings file found":""}</small></h4>
+    :`<input type="password" id="key_${n}" aria-label="${title} API key" placeholder="API key"><button data-savekey="${n}">Save key</button>${toggle(n,false)}`}<a class="btn push" href="${link}" target="_blank" rel="noreferrer">Get a key</a></div></div>`};
+  const keyCards=()=>webList().filter(x=>x.group==="apis").map(keyCard).join("")||none;
+  let program=null, steam=null, steamPanel={};
+  const isOpen=key=>db.folds?.[key]??!["program","web"].includes(key);
+  const appCards=()=>[...(steam===null?[]:[{id:"steam",html:steamCard()}]),...mods.map(m=>({id:m.id,html:modCard(m)}))]
+    .sort((a,b)=>{const at=x=>{const i=(db.app_order||[]).indexOf(x.id);return i<0?99:i};return at(a)-at(b)});
+  const apps=()=>appCards().map((c,n,all)=>c.html.replace("<!--order-->",all.length>1?`<button data-app="${c.id}" data-step="-1" ${n?"":"disabled"} aria-label="Move up" title="Move up">↑</button><button data-app="${c.id}" data-step="1" ${n<all.length-1?"":"disabled"} aria-label="Move down" title="Move down">↓</button>`:"")).join("");
+  const panel=(k,label)=>`<button class="seg" data-panel="${k}" aria-expanded="${!!steamPanel[k]}" aria-pressed="${!!steamPanel[k]}">${label}</button>`;
+  const steamCard=()=>steam===false?`<div class="section"><h4>Steam Integration <small>· Missing or not working</small></h4><div class="row"><button data-part="steam">Replace</button><!--order--></div></div>`
+    :`<div class="section"><h4>Steam Integration <span class="ver">${esc(steam.version)}</span> <small>· ${steam.enabled?(steam.root?`${steam.installed} game${steam.installed===1?"":"s"} installed in Steam`:"Steam not found"):"Disabled"}</small></h4>
+    <p>Tells you when you install or uninstall games in Steam, and follows games Steam moves.</p>
+    <div class="row"><button data-steam="enabled">${steam.enabled?"Disable":"Enable"}</button>${panel("options","Options")}${panel("folders",`Folders (${steam.libraries.length})`)}${steamPending.length?`<button data-steam="review">Review changes (${steamPending.length})</button>`:""}<!--order--></div>
+    ${steamPanel.options?`<div style="display:flex;flex-direction:column;align-items:flex-start;gap:8px;margin-top:10px"><label style="display:flex;align-items:center;gap:8px"><input type="checkbox" style="width:auto" data-steam="notify" ${steam.notify?"checked":""}> Ask me about installs and uninstalls</label><button data-steam="restore" ${steam.removed?"":"disabled"}>Ask again about skipped games (${steam.removed})</button>${panel("exclude",`Exclude games (${(steam.games||[]).filter(x=>x.excluded).length})`)}${steamPanel.exclude?`<p class="path">Ticked games are not detected: no adding, no uninstall notices, no following moves.</p><input type="text" id="sxq" aria-label="Filter games" placeholder="Filter games"><div id="sxlist" style="max-height:220px;overflow:auto;width:100%">${(steam.games||[]).map(x=>`<label style="display:flex;align-items:center;gap:8px;padding:3px 0"><input type="checkbox" style="width:auto" data-exclude="${x.appid}" ${x.excluded?"checked":""}> ${esc(x.name)}</label>`).join("")||'<p class="path">No Steam games found.</p>'}</div>`:""}<button data-part="steam">Replace module</button></div>`:""}
+    ${steamPanel.folders?(steam.libraries.map(x=>`<p class="path">${esc(x)}</p>`).join("")||'<p class="path">No Steam folders found.</p>'):""}</div>`;
+  const fold=(key,title,body)=>`<details class="fold" data-fold="${key}" ${isOpen(key)?"open":""}><summary>${title}</summary>${body}</details>`;
+  const programList=()=>!program?"":fold("program","Core",program.parts.filter(p=>p.id!=="steam").map(p=>`<div class="section"><h4>${esc(p.name)} ${p.version?`<span class="ver">${esc(p.version)}</span>`:""} <small><i class="light ${p.present?"":"off"}" aria-hidden="true"></i>${p.present?"Active":"Missing"}</small></h4><p>${esc(p.about)}</p><p class="path">${esc(p.path)}</p><div class="row"><button data-part="${p.id}">Replace</button></div></div>`).join("")+(program.internal?`<div class="section"><h4>Internal <small><i class="light" aria-hidden="true"></i>Active</small></h4><p>Required. mgl won't run without this folder.</p><p class="path">${esc(program.internal)}</p></div>`:""));
+  const modCard=m=>`<div class="section"><h4>${esc(m.name)} <small>by ${esc(m.author)}</small> <small>· ${m.installed?(m.enabled?"Installed":"Installed, disabled"):"Not installed"}${m.config?" · settings file found":""}</small></h4>
     <p>${esc(m.about)}</p><p class="path">${esc(m.folder)}</p>
-    <div class="row">${m.installed?`<button data-mod="toggle" data-i="${m.id}">${m.enabled?"Disable":"Enable"}</button><button data-mod="open" data-i="${m.id}" ${m.enabled?"":"disabled"}>Open</button><button data-mod="install" data-i="${m.id}">Replace</button><button data-mod="remove" data-i="${m.id}">Remove</button>`:`<button class="go" data-mod="download" data-i="${m.id}">Install</button><button data-mod="install" data-i="${m.id}">Choose file</button>`}<a class="btn push" href="${esc(m.url)}" target="_blank" rel="noreferrer">Download page</a></div></div>`).join(""))+fold("web","Web Assets",webCards())+fold("apis","APIs",keyCard("sgdb","SteamGridDB","gkey","gsave","https://www.steamgriddb.com/profile/preferences/api")+keyCard("rawg","RAWG","rkey","rsave","https://rawg.io/apidocs"));
+    <div class="row">${m.installed?`<button data-mod="toggle" data-i="${m.id}">${m.enabled?"Disable":"Enable"}</button><button data-mod="open" data-i="${m.id}" ${m.enabled?"":"disabled"}>Open</button><button data-mod="install" data-i="${m.id}">Replace</button><button data-mod="remove" data-i="${m.id}">Remove</button>`:`<button class="go" data-mod="download" data-i="${m.id}">Install</button><button data-mod="install" data-i="${m.id}">Choose file</button>`}<!--order--><a class="btn push" href="${esc(m.url)}" target="_blank" rel="noreferrer">Download page</a></div></div>`;
+  const moduleList=()=>!mods?`<p>${waiting("Loading…")}</p>`:programList()+fold("apps","Apps",apps())+fold("web","Web Assets",webCards())+fold("apis","APIs",keyCards());
   const diskSection=()=>{
     if(!disk)return `<div class="section"><h4>Disk usage</h4><p>${waiting("Calculating…")}</p></div>`;
     const size=b=>b?fmt(b):"0 MB";
@@ -1216,27 +1309,34 @@ function prefs(){
     <div class="section"><h4>UI</h4><div class="cards">${swatch("bg","Background")}${swatch("panel","Panels")}${swatch("text","Text")}${swatch("accent","Accent")}</div>
     <div class="cards">${select("Font","font",[["Default",DEF.font],["Segoe","'Segoe UI',sans-serif"],["Serif","Georgia,serif"],["Mono","Consolas,monospace"],...(db.fonts||[]).map(n=>[esc(n.replace(/\.\w+$/,"")),fontValue(n)])])}${select("Selected game","select",[["Full color","full"],["Outline","outline"]])}${select("Library button","back",[["Hidden","hide"],["Shown","show"]])}
     <label class="field">Cover size<input type="range" min="120" max="280" data-k="tile" value="${s.tile}"></label></div></div>
-    <div class="section"><h4>Custom fonts</h4><p class="path">Installed into assets/fonts, then chosen under Font. A link must point straight to a TTF, OTF, WOFF or WOFF2 file.</p><div class="row"><input type="text" id="flink" aria-label="Font link" placeholder="https://…/font.ttf"><button id="addlink">Install from link</button><button id="addfile">Choose file</button><input type="file" id="fontfile" accept=".ttf,.otf,.woff,.woff2" hidden></div>${(db.fonts||[]).map((n,i)=>`<div class="row"><span style="font-family:'mgl-${esc(n)}'">${esc(n)}</span><button class="push" data-delfont="${i}">Remove</button></div>`).join("")}</div>
+    <div class="section"><h4>Custom fonts</h4><p class="path">Installed into assets/fonts, then chosen under Font. Choose a TTF, OTF, WOFF or WOFF2 file, or a zip or folder to install its bold, italic and other styles as one font. A link must point straight to a font or zip.</p><div class="row"><input type="text" id="flink" aria-label="Font link" placeholder="https://…/font.ttf"><button id="addlink">Install from link</button><button id="addfile">Choose file or zip</button><button id="addfolder">Choose folder</button><input type="file" id="fontfile" accept=".ttf,.otf,.woff,.woff2,.zip" hidden></div>${(db.fonts||[]).map((n,i)=>`<div class="row"><span style="font-family:'mgl-${esc(n)}'">${esc(n)}</span><button class="push" data-delfont="${i}">Remove</button></div>`).join("")}</div>
     <div class="section"><h4>Program icon</h4><p class="path">Used for the app window and the Global Settings button. Applies right away.</p><div class="row">${db.app_icon?`<img class="thumb" src="/appicon?t=${TOKEN}&v=${db.app_icon}" alt="Current icon">`:`<span class="thumb">Default</span>`}<button id="pickicon">Import</button><input type="file" id="iconfile" accept=".png,.jpg,.jpeg,.webp,.gif,.ico,.bmp" hidden>${db.app_icon?'<button id="reseticon">Use default</button>':""}</div></div>
 </div>
-    <div class="pane" ${tab==="about"?"":"hidden"}><div class="section"><h4 class="appname">${db.app_icon?`<img src="/appicon?t=${TOKEN}&v=${db.app_icon}" alt="">`:""}mgl (Modular Game Launcher)</h4><p>Version ${VERSION}</p><p>Coded with Claude</p><div class="row"><button id="checkupdate">Check for updates</button><button id="update">Update from zip</button><button id="restart">Restart mgl</button></div></div>${diskSection()}</div>
+    <div class="pane" ${tab==="about"?"":"hidden"}><div class="section"><h4 class="appname">${db.app_icon?`<img src="/appicon?t=${TOKEN}&v=${db.app_icon}" alt="">`:""}mgl (Modular Game Launcher)</h4><p>Version <span class="ver">${VERSION}</span>, released ${niceDate(RELEASED)}</p><p>Coded with Claude</p><div class="row"><button id="checkupdate">Check for updates</button><button id="update">Update from zip</button><button id="restart">Restart mgl</button></div></div>${diskSection()}</div>
     <div class="row"><button class="go" id="ok">Save settings</button><button id="no">Cancel</button></div>`;d.scrollTop=top;
-    for(const x of d.querySelectorAll("[data-fold]"))x.ontoggle=()=>folded[x.dataset.fold]=!x.open;};
+    for(const x of d.querySelectorAll("[data-fold]"))x.ontoggle=()=>{const k=x.dataset.fold;if(x.open!==isOpen(k)){db.folds={...db.folds,[k]:x.open};api("ui",{folds:db.folds})}};};
   const d=modal("");d.classList.add("large");draw();
   d.oninput=e=>{
     const {k,f,lf}=e.target.dataset;
+    if(e.target.id==="sxq")for(const x of d.querySelectorAll("#sxlist label"))x.style.display=x.textContent.toLowerCase().includes(e.target.value.toLowerCase())?"flex":"none";
     if(lf)s.launchers[e.target.closest(".drow").dataset.l][lf]=e.target.value;
     if(k){s[k]=e.target.value;theme(s)}
     if(f)s.drives[e.target.closest(".drow").dataset.n][f]=e.target.value;
   };
   const installFont=async body=>{
-    const r=await api("add_font",body);db.fonts=r.fonts;loadFonts(r.fonts);s.font=fontValue(r.name);theme(s);draw();say("Font installed. Save settings to keep it selected.");
+    const r=await api("add_font",body);db.fonts=r.fonts;db.faces=r.faces;loadFonts(r.faces);s.font=fontValue(r.name);theme(s);draw();say(`${r.added.length>1?r.added.length+" fonts":"Font"} installed. Save settings to keep your choice.`);
   };
   d.onchange=async e=>{
     if(e.target.id==="fontfile"){
       const file=e.target.files[0];if(!file)return;
-      const read=new FileReader();read.onload=()=>installFont({name:file.name,data:read.result.split(",")[1]||""});return read.readAsDataURL(file);
+      const read=new FileReader();read.onload=()=>installFont({name:file.name,data:read.result.split(",")[1]||""}).catch(()=>{});e.target.value="";return read.readAsDataURL(file);
     }
+    if(e.target.dataset.exclude){
+      steam=await api("steam_option",{name:"exclude",appid:+e.target.dataset.exclude});  // no redraw, so your place in the list stays
+      d.querySelector('[data-panel="exclude"]').textContent=`Exclude games (${steam.games.filter(x=>x.excluded).length})`;
+      return;
+    }
+    if(e.target.dataset.steam==="notify"){steam=await api("steam_option",{name:"notify"});return draw()}
     if(e.target.id==="wipecheck"){$("#wipeok").disabled=!e.target.checked;return}
     if(e.target.id==="iconfile"){
       const file=e.target.files[0];if(!file)return;
@@ -1248,8 +1348,13 @@ function prefs(){
   };
   d.onclick=async e=>{
     const b=e.target.closest("button");if(!b)return;
-    if(b.dataset.tab){tab=b.dataset.tab;wiping=false;draw();if(tab==="about")await measure();if(tab==="modules"){mods=setMods(await api("modules"));program=await api("program_files");draw()}}
-    if(b.dataset.part&&confirm("It is better to use \"Update from zip\" in the About tab, which updates the engine and interface together. Files from different versions may not work with each other.\n\nReplace only this file and restart? Unsaved settings here are lost.")){const part=b.dataset.part,{path}=await api("pick",{kind:part});if(path){b.disabled=true;try{await api("replace_part",{part,path})}catch(e){b.disabled=false;return}return restartApp()}}
+    if(b.dataset.tab){tab=b.dataset.tab;wiping=false;draw();if(tab==="about")await measure();if(tab==="modules"){mods=setMods(await api("modules"));program=await api("program_files");db.services=await api("services");steam=await api("steam_state").catch(()=>false);draw()}}
+    const opt=b.dataset.steam;
+    if(b.dataset.panel){steamPanel[b.dataset.panel]=!steamPanel[b.dataset.panel];draw()}
+    if(opt==="review"){steamLater.clear();say("The Steam changes open after you close Settings.")}
+    else if(opt&&opt!=="notify"){steam=await api("steam_option",{name:opt});draw()}
+    if(b.dataset.app){const order=appCards().map(c=>c.id),i=order.indexOf(b.dataset.app),j=i+ +b.dataset.step;[order[i],order[j]]=[order[j],order[i]];db.app_order=order;await api("ui",{app_order:order});draw()}
+    if(b.dataset.part&&confirm("It is better to use \"Update from zip\" in the About tab, which updates the engine and interface together. Files from different versions may not work with each other.\n\nReplace only this file and restart? Unsaved settings here are lost.")){const part=b.dataset.part,{path}=await api("pick",{kind:part==="steam"?"engine":part});if(path){b.disabled=true;try{await api("replace_part",{part,path})}catch(e){b.disabled=false;return}return restartApp()}}
     const act=b.dataset.mod, id=b.dataset.i;
     if(act==="download"&&confirm("Download the latest Game Mover from github.com/pivotiiii/game_mover into mgl's modules folder?")){
       b.disabled=true;b.textContent="Installing…";b.classList.add("loading");
@@ -1274,16 +1379,17 @@ function prefs(){
       b.disabled=true;b.textContent="Checking…";b.classList.add("loading");
       try{
         const r=await api("check_updates");
-        if(r.newer)updateWindow(r);
-        else say(r.new?`mgl is up to date (${r.current}). The latest in the versions folder is ${r.new}.`:`No mgl update zips found. Put them in ${r.folder}`,true);
+        if(r.newer||r.full)updateWindow(r);
+        else say(r.problem?`${r.problem} No newer version is in ${r.folder} either.`:`mgl is up to date (${r.current}).`,true);
       }finally{b.disabled=false;b.textContent="Check for updates";b.classList.remove("loading")}
     }
     if(b.id==="restart"){b.disabled=true;return restartApp().catch(()=>b.disabled=false)}
     if(b.id==="addfile")$("#fontfile").click();
+    if(b.id==="addfolder"){const{path}=await api("pick",{kind:"folder"});if(path){b.disabled=true;try{await installFont({folder:path})}catch(e){b.disabled=false}}}
     if(b.id==="addlink"){const link=$("#flink").value.trim();if(!link)return say("Paste a font link first.");b.disabled=true;try{await installFont({link})}catch(e){b.disabled=false}}
     if(b.dataset.delfont){
       const n=db.fonts[b.dataset.delfont];if(!confirm(`Remove the font ${n}?`))return;
-      db.fonts=(await api("remove_font",{name:n})).fonts;loadFonts(db.fonts);
+      const left=await api("remove_font",{name:n});db.fonts=left.fonts;db.faces=left.faces;loadFonts(db.faces);
       if(s.font===fontValue(n))s.font=DEF.font;
       if(db.settings.font===fontValue(n)){db.settings.font=DEF.font;await api("settings",db.settings)}
       theme(s);draw();
@@ -1300,10 +1406,9 @@ function prefs(){
     }
     if(b.id==="savepreset"){const n=$("#pname").value.trim()||"Custom "+(Object.keys(s.presets||{}).length+1);if(PRESETS[n])return say("That name is taken by a built-in preset.");s.presets={...s.presets,[n]:Object.fromEntries(COLORS.map(k=>[k,s[k]]))};draw()}
     if(b.dataset.delpreset){delete s.presets[b.dataset.delpreset];draw()}
-    if(b.id==="gsave"){const key=$("#gkey").value.trim();await api("sgdb_key",{key});db.sgdb=!!key;db.apis_off=(db.apis_off||[]).filter(n=>n!=="sgdb");draw();render();say(key?"SteamGridDB key saved.":"SteamGridDB key removed.")}
-    if(b.id==="rsave"){const key=$("#rkey").value.trim();await api("rawg_key",{key});db.rawg=!!key;db.apis_off=(db.apis_off||[]).filter(n=>n!=="rawg");draw();render();say(key?"RAWG key saved.":"RAWG key removed.")}
+    if(b.dataset.savekey){const n=b.dataset.savekey,key=$("#key_"+n).value.trim();await api("service_key",{name:n,key});db[n]=!!key;db.apis_off=(db.apis_off||[]).filter(x=>x!==n);draw();render();say(key?"Key saved.":"Key removed.")}
     if(b.dataset.api){db.apis_off=await api("api_toggle",{name:b.dataset.api});draw();render()}
-    if(b.dataset.delkey&&confirm("Remove this saved API key?")){const n=b.dataset.delkey;await api(n+"_key",{key:""});db[n]=false;draw();render()}
+    if(b.dataset.delkey&&confirm("Remove this saved API key?")){const n=b.dataset.delkey;await api("service_key",{name:n,key:""});db[n]=false;draw();render()}
     if(b.id==="adddrive"){s.drives.push({letter:"",name:"",type:"HDD",color:"#7cc4ff"});draw()}
     if(b.dataset.del){s.drives.splice(+b.dataset.del,1);draw()}
     if(b.id==="no")d.close();
@@ -1380,7 +1485,7 @@ document.addEventListener("click",async e=>{
   if(a==="get")matchDialog(g,b.dataset.i);
   if(a==="foldername"){g.name=folderName(g);keep(g);render()}
   if(a==="pull"){b.disabled=true;await pullServices(g);b.disabled=false}
-  if(a==="sgdb")db.sgdb?sgdbDialog(g):say("Add your SteamGridDB key in Global Settings, Modules.");
+  if(a==="service"){const x=webList().find(x=>x.id===b.dataset.i);if(!x)return;x.key&&!db[x.id]?say(`Add your ${x.name} key in Global Settings, Modules.`):await serviceWindow(x.id,g)}
   if(a==="addmulti"){const k=b.dataset.k;g[k]=(g[k]||"")+"\n";keep(g);info(g);[...document.querySelectorAll(`[data-multi="${k}"]`)].at(-1)?.focus()}
   if(a==="delmulti"){const k=b.dataset.k;g[k]=g[k].split("\n").filter((_,n)=>n!==+b.dataset.i).join("\n");keep(g);info(g)}
   if(a==="addrelease"){editReleases(g).push({date:"",region:"",platform:""});keep(g);info(g)}
@@ -1642,8 +1747,9 @@ async function closeHelper(){
 }
 let closed=false;
 try{closed=!!sessionStorage.getItem("closedHelper");sessionStorage.removeItem("closedHelper")}catch(e){}
-if(SERVER!==VERSION)say(closed?`The old mgl helper was closed, but the engine (${SERVER}) still doesn't match the interface (${VERSION}). Use "Update from zip" in the About tab.`
-  :`An older mgl helper is still running (engine ${SERVER}, interface ${VERSION}), so some settings will not save.`,true,closed?null:closeButton);
+const older=(a,b)=>a.slice(1).localeCompare(b.slice(1),undefined,{numeric:true})<0;
+if(!ENGINE.startsWith("v")||older(ENGINE,NEEDS_ENGINE))say(closed?`The old mgl helper was closed, but the engine still doesn't match the interface. Use "Update from zip" in the About tab.`
+  :`An older mgl helper is still running, so some settings will not save.`,true,closed?null:closeButton);
 else if(closed)say(`The old mgl helper closed successfully. mgl is now running ${VERSION}.`,true);
-Promise.all([api("data"),api("modules").then(setMods)]).then(([d])=>{db=d;db.games.forEach(g=>{if(g.store_status==="Classic")g.store_status=""});loadFonts(db.fonts||[]);theme(db.settings);appIcon();launcherBar();render();poll()});
+Promise.all([api("data"),api("modules").then(setMods)]).then(([d])=>{db=d;db.games.forEach(g=>{if(g.store_status==="Classic")g.store_status=""});loadFonts(db.faces);theme(db.settings);appIcon();launcherBar();render();poll();steamWatch()});
 </script></body></html>
