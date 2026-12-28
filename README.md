@@ -1,4 +1,5 @@
 mgl (modular game launcher)
+
 idea and concept by par moi, and almost entirely vibecoded with Claude. 
 with heavy testing, supervision, and constant back and forths for every feature introduced.
 
