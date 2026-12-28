@@ -1,0 +1,9 @@
+{
+  "version": "v0.0.412",
+  "move": [],
+  "remove": [],
+  "legacy": [
+    "modules/web/web_nexus.html",
+    "modules/steam/steam_library.py"
+  ]
+}
