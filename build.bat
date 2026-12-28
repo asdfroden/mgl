@@ -10,6 +10,8 @@ build\env\Scripts\pyinstaller --noconfirm --windowed --name mgl --contents-direc
 xcopy /e /i /y build\out\mgl mgl >nul || goto fail
 xcopy /i /y modules\engine mgl\modules\engine >nul || goto fail
 xcopy /i /y modules\web mgl\modules\web >nul || goto fail
+xcopy /i /y modules\steam mgl\modules\steam >nul || goto fail
+xcopy /i /y modules\webservices mgl\modules\webservices >nul || goto fail
 for %%F in (code\mAIO_engine.py code\maio.py code\nexus.html code\index.html app\mAIO_engine.py app\nexus.html) do if exist mgl\%%F del mgl\%%F
 if exist mgl\_internal rmdir /s /q mgl\_internal
 echo Done. Your app is mgl\mgl.exe
